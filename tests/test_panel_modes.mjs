@@ -1,0 +1,26 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import vm from "node:vm";
+let Panel;
+const sandbox={HTMLElement:class{attachShadow(){this.shadowRoot={addEventListener(){},querySelectorAll(){return []}}}},customElements:{get(){return null},define(n,c){Panel=c}},confirm:()=>true};
+vm.runInNewContext(fs.readFileSync(new URL("../custom_components/predictive_retic/www/panel.js",import.meta.url),"utf8"),sandbox);
+const p=new Panel();
+p.data={config:{enabled:false,predictive:true,default_minutes:15,areas:[{id:"front",name:"Front",sensors:[]}],zones:[],days:[2,5]},mode_entities:{enabled:"switch.predictive_retic_control",predictive:"switch.predictive_retic_predictive_mode"},plan:{next:1797623400,areas:{front:{}},zones:[{name:"Front top",area:"front",estimated_minutes:25,fixed_runtime:15,selected_minutes:25,eligible_minutes:25,estimate_reason:"Maximum runtime reached",eligibility:"Eligible at next window",maximum_minutes:25}]}};
+p.render=()=>{};
+assert(p.modeControls().includes('aria-label="Retic control"'));
+assert(p.modeControls().includes('aria-label="Predictive retic"'));
+assert(p.runtimeOverview().includes("Predicted watering runtimes"));
+assert(p.runtimeOverview().includes("Fixed schedule: 15 min"));
+p.call=async(type,data)=>{
+  assert.equal(type,"mode");
+  assert.equal(data.key,"predictive");
+  assert.equal(data.enabled,false);
+  return {...p.data,config:{...p.data.config,predictive:false},plan:{...p.data.plan,zones:[{...p.data.plan.zones[0],selected_minutes:15,eligible_minutes:15}]}};
+};
+await p.click({target:{closest:()=>({dataset:{action:"toggle-mode",key:"predictive"}})}});
+assert.equal(p.data.config.predictive,false);
+assert(p.runtimeOverview().includes("Fixed watering runtimes"));
+assert(p.runtimeOverview().includes("Predictive estimate: 25 min"));
+assert(p.runtimeOverview().includes("15 <span>min"));
+assert(p.modeControls().includes("Fixed runtimes"));
+console.log("Native mode dashboard controls and fixed/predictive previews passed");

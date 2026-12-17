@@ -5,7 +5,7 @@ existing valves, moisture probes and weather sources, and monitor a dedicated
 sidebar dashboard. No templates, helpers, Lovelace YAML or external cloud
 service are needed.
 
-**Version 0.2.3 — prominent predicted watering runtimes.** The planning engine has
+**Version 0.3.0 — native control switches and fixed/predictive scheduling.** The planning engine has
 unit tests, but the integration has not yet been tested against a running Home
 Assistant installation or real irrigation hardware.
 
@@ -30,7 +30,7 @@ Manual installation: copy `custom_components/predictive_retic` into
 - **Overview:** prominent per-zone predicted runtime cards, seven-day weather outlook with condition icons, temperatures and rainfall, source availability, current averaged moisture, measured seven-day history, no-watering
   projection through the following allowed watering day, estimated drying rate,
   weather-match count, confidence label and suggested minutes per valve.
-- **Settings:** assign up to five ordered weather sources, choose average or priority/failover, optional today rain forecast and hourly measured
+- **Settings:** scheduling section with watering days, start time, default fixed runtime and per-valve overrides; assign up to five ordered weather sources, choose average or priority/failover, optional today rain forecast and hourly measured
   rain sensors, optional control interlock and master/pump switch, allowed days,
   start time, moisture areas, probe freshness, settling period, moisture targets,
   zone sequence, runtime limits and provisional gain.
@@ -107,10 +107,52 @@ backyard_watering, or headerless rows in the original ten-column order. Missing 
 all-zero weather are treated as ambiguous missing data. Duplicate UTC hour
 buckets are skipped. Keep your original CSV as a backup.
 
+## Control switches and scheduling
+
+Two native Home Assistant switch entities are created when the integration is
+loaded. The suggested entity IDs are:
+
+- `switch.predictive_retic_control`: master permission for this integration's
+  scheduled watering (off by default).
+- `switch.predictive_retic_predictive_mode`: selects adaptive runtimes when on,
+  or fixed runtimes when off (on by default, preserving prior behaviour).
+
+Entity registry clashes or user renaming can change the actual IDs. Both
+switches are available to normal Home Assistant automations and on the Overview.
+Their states are persisted in the integration's local store, not duplicated
+in helpers. Switching control off cancels a current integration-owned run and
+attempts to verify that all owned switches are off. It does not stop unrelated
+manual watering. A predictive-mode change during a running cycle applies to the
+next plan; it does not alter a valve's in-progress runtime. Turning either switch
+on does not trigger watering immediately or catch up missed schedules.
+
+| Retic control | Predictive mode | Behaviour |
+|---|---|---|
+| Off | Either | Monitoring and learning only |
+| On | Off | Fixed runtime, allowed watering days and start time |
+| On | On | Adaptive runtime, same watering days and start time |
+
+Open **Settings → Scheduling** to configure your shared schedule and default
+fixed runtime per valve (initially 15 minutes). Under valve settings, set a fixed
+override to zero to inherit the default, or enter a duration of 1–30 minutes.
+Each valve's configured maximum is always respected; the predictive minimum
+does not apply to fixed mode. Fixed mode does not require available moisture
+readings or three accepted learning days. Rain permission, interlock, feedback,
+sequential operation and maximum total runtime still apply in both modes.
+Weather and moisture learning continue in every mode. The overview shows
+the chosen mode's runtime prominently and the alternative estimate alongside it.
+An older settings form cannot silently change the native switch states.
+
+Existing saved schedules, mappings and the prior automatic-control permission
+are retained on upgrade. Existing automatic watering remains predictive unless
+you turn that mode off. Verify the switch states, valve wiring, and hardware
+timeout before enabling control; don't run an external scheduled irrigation
+automation concurrently.
+
 ## Automatic watering and safeguards
 
-Automatic control is optional and **disabled by default**. A zone needs at least
-three accepted training intervals before the integration will actuate it.
+Automatic control is optional and **disabled by default**. In predictive mode a zone needs at least
+three accepted training intervals before the integration will actuate it. Fixed mode does not use that requirement.
 Test monitoring first; use the integration's suggested runtime alongside your
 existing irrigation system until it is credible. Do not run two schedulers.
 
@@ -147,6 +189,7 @@ python -m compileall -q custom_components
 node --check custom_components/predictive_retic/www/panel.js
 node tests/test_panel_weather.mjs
 node tests/test_panel_runtime.mjs
+node tests/test_panel_modes.mjs
 ```
 
 Open issues for installation errors, calibration feedback and requested

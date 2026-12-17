@@ -62,6 +62,43 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(sum(z["estimated_minutes"] for z in zones),125)
         self.assertEqual(sum(z["eligible_minutes"] for z in zones),0)
         self.assertIn("120 min",zones[0]["eligibility"])
+    def test_fixed_mode_no_moisture_or_learning(self):
+        self.cfg["predictive"]=False
+        self.cfg["default_minutes"]=17
+        self.live["areas"]["front"]["moisture"]=None
+        p=m.make_plan(self.cfg,self.now,self.live,{},[],0)
+        z=p["zones"][0]
+        self.assertEqual(p["mode"],"fixed")
+        self.assertIsNone(z["estimated_minutes"])
+        self.assertEqual(z["fixed_runtime"],17)
+        self.assertEqual(z["eligible_minutes"],17)
+    def test_fixed_mode_rain_guard(self):
+        self.cfg["predictive"]=False
+        for rain in (None,4,9):
+            z=m.make_plan(self.cfg,self.now,self.live,{},[],rain)["zones"][0]
+            self.assertEqual(z["selected_minutes"],15)
+            self.assertEqual(z["eligible_minutes"],0)
+    def test_fixed_mode_override_and_max(self):
+        self.cfg["predictive"]=False
+        self.cfg["default_minutes"]=29
+        self.assertEqual(m.make_plan(self.cfg,self.now,self.live,{},[],0)["zones"][0]["eligible_minutes"],25)
+        self.cfg["zones"][0]["fixed_minutes"]=7
+        z=m.make_plan(self.cfg,self.now,self.live,{},[],0)["zones"][0]
+        self.assertEqual(z["eligible_minutes"],7)
+    def test_fixed_mode_total_guard(self):
+        self.cfg["predictive"]=False
+        self.cfg["default_minutes"]=25
+        self.cfg["zones"]=[{**self.cfg["zones"][0],"id":str(i),"valve":"switch.v"+str(i)} for i in range(5)]
+        plan=m.make_plan(self.cfg,self.now,self.live,{},[],0)
+        self.assertTrue(plan["runtime_limit_exceeded"])
+        self.assertEqual(sum(z["eligible_minutes"] for z in plan["zones"]),0)
+    def test_mode_defaults_and_validation(self):
+        cfg=m.validate_config({})
+        self.assertFalse(cfg["enabled"])
+        self.assertTrue(cfg["predictive"])
+        self.assertEqual(cfg["default_minutes"],15)
+        with self.assertRaises(ValueError):m.validate_config({"predictive":"off"})
+        with self.assertRaises(ValueError):m.validate_config({"default_minutes":31})
     def test_training(self):
         examples=m.training_examples(self.rows(),"front")
         self.assertEqual(len(examples),2)

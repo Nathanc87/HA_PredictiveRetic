@@ -43,7 +43,7 @@ def average(values):
 def defaults():
     return {
         "name": "Garden", "weather": "", "weather_sources": [], "weather_mode": "average", "rain_forecast": "", "rain_actual": "",
-        "interlock": "", "master": "", "enabled": False,
+        "interlock": "", "master": "", "enabled": False, "predictive": True, "default_minutes": 15,
         "days": [2, 5], "time": "06:30", "rain_limit": 4.0,
         "stale_hours": 48, "settle_hours": 12, "areas": [], "zones": [],
     }
@@ -55,8 +55,8 @@ def validate_config(config):
     c.update(config)
     if not isinstance(c["name"], str) or not c["name"].strip():
         raise ValueError("Enter a controller name")
-    if not isinstance(c["enabled"], bool):
-        raise ValueError("Invalid automatic control mode")
+    if not isinstance(c["enabled"], bool) or not isinstance(c["predictive"], bool):
+        raise ValueError("Invalid control or predictive mode")
     if not isinstance(c["days"], list) or not c["days"] or any(type(d) is not int or d not in range(7) for d in c["days"]):
         raise ValueError("Select at least one watering day")
     c["days"] = sorted(set(c["days"]))
@@ -65,7 +65,7 @@ def validate_config(config):
             raise ValueError
     except (ValueError, TypeError):
         raise ValueError("Watering time must be HH:MM") from None
-    for key, low, high in (("rain_limit", 0.1, 100), ("stale_hours", 1, 168), ("settle_hours", 0, 48)):
+    for key, low, high in (("rain_limit", 0.1, 100), ("stale_hours", 1, 168), ("settle_hours", 0, 48), ("default_minutes", 1, MAX_ZONE_MINUTES)):
         value = number(c[key], low, high)
         if value is None:
             raise ValueError(f"Invalid {key}")
@@ -121,6 +121,9 @@ def validate_config(config):
             z[key] = number(z.get(key), low, high)
             if z[key] is None:
                 raise ValueError(f"Invalid {key} for {z['name']}")
+        z["fixed_minutes"] = number(z.get("fixed_minutes", 0), 0, MAX_ZONE_MINUTES)
+        if z["fixed_minutes"] is None:
+            raise ValueError(f"Invalid fixed runtime override for {z['name']}")
         if z["minimum_minutes"] > z["maximum_minutes"]:
             raise ValueError("Minimum runtime exceeds maximum")
     if c["enabled"] and (not c["weather_sources"] or not c["zones"]):
@@ -366,34 +369,39 @@ def make_plan(config, now, live, examples, forecast, rain):
                 reason = "Estimated moisture deficit"
                 if deficit/z["gain"] > z["maximum_minutes"]:
                     reason = "Maximum runtime reached"
-        # Keep the predicted moisture requirement separate from rain/control
-        # restrictions. An unavailable forecast must never masquerade as zero need.
-        estimated_runtime = runtime if deficit is not None else None
+        predicted_runtime = runtime if deficit is not None else None
         estimate_reason = reason
+        fixed_setting = z.get("fixed_minutes", 0) or config.get("default_minutes", 15)
+        fixed_runtime = min(fixed_setting, z["maximum_minutes"])
+        predictive = config.get("predictive", True)
+        selected_runtime = predicted_runtime if predictive else fixed_runtime
+        if not predictive:
+            runtime = fixed_runtime
+            reason = "Fixed runtime (maximum capped)" if fixed_runtime < fixed_setting else "Fixed schedule runtime"
         if rain is None:
             runtime, reason = 0, "Rain forecast unavailable"
         elif rain >= config["rain_limit"]:
             runtime, reason = 0, "Rain forecast above limit"
-        eligible = runtime if a["examples"] >= 3 else 0
-        if estimated_runtime is None:
+        eligible = runtime if not predictive or a["examples"] >= 3 else 0
+        if selected_runtime is None:
             eligibility = "Moisture unavailable"
-        elif estimated_runtime == 0:
+        elif selected_runtime == 0:
             eligibility = "No watering required"
         elif runtime == 0:
             eligibility = reason
-        elif a["examples"] < 3:
+        elif predictive and a["examples"] < 3:
             eligibility = f"Learning: {a['examples']}/3 accepted intervals"
         else:
             eligibility = "Eligible at next window"
         zones.append({**z, "minutes": runtime, "reason": reason,
-                      "estimated_minutes": estimated_runtime, "estimate_reason": estimate_reason,
+                      "estimated_minutes": predicted_runtime, "estimate_reason": estimate_reason,
+                      "fixed_runtime": fixed_runtime, "selected_minutes": selected_runtime,
                       "eligible_minutes": eligible, "eligibility": eligibility})
-    # Mirror the controller's existing combined scheduled runtime limit in the
-    # display only. It independently checks this limit before opening valves.
-    if sum(z["eligible_minutes"] for z in zones) > 120:
+    # Shared with the scheduler so fixed mode cannot exceed the same hard limit.
+    runtime_limit_exceeded = sum(z["eligible_minutes"] for z in zones) > 120
+    if runtime_limit_exceeded:
         for z in zones:
             if z["eligible_minutes"]:
                 z["eligible_minutes"] = 0
                 z["eligibility"] = "Blocked: combined runtime exceeds 120 min"
-
-    return {"areas": areas, "zones": zones, "next": first, "following": following, "rain": rain, "forecast_until": max((r["end"] for r in forecast), default=None)}
+    return {"areas": areas, "zones": zones, "next": first, "following": following, "rain": rain, "runtime_limit_exceeded": runtime_limit_exceeded, "mode": "predictive" if config.get("predictive",True) else "fixed", "forecast_until": max((r["end"] for r in forecast), default=None)}

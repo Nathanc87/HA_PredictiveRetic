@@ -5,12 +5,13 @@ import logging
 import voluptuous as vol
 from homeassistant.components import frontend, panel_custom, websocket_api
 from homeassistant.components.http import StaticPathConfig
-from homeassistant.const import EVENT_HOMEASSISTANT_STOP
+from homeassistant.const import EVENT_HOMEASSISTANT_STOP, Platform
 from homeassistant.core import HomeAssistant
 
 from .controller import ReticController
 
 DOMAIN = "predictive_retic"
+PLATFORMS = [Platform.SWITCH]
 _LOG = logging.getLogger(__name__)
 
 async def async_setup(hass: HomeAssistant, config):
@@ -19,7 +20,7 @@ async def async_setup(hass: HomeAssistant, config):
         await hass.http.async_register_static_paths([
             StaticPathConfig("/predictive_retic_assets", str(Path(__file__).parent / "www"), False)
         ])
-        for handler in (ws_get, ws_configure, ws_configure_weather, ws_refresh, ws_import, ws_stop, ws_export):
+        for handler in (ws_get, ws_configure, ws_configure_weather, ws_mode, ws_refresh, ws_import, ws_stop, ws_export):
             websocket_api.async_register_command(hass, handler)
         data["registered"] = True
     return True
@@ -30,16 +31,19 @@ async def async_setup_entry(hass, entry):
         await async_setup(hass, {})
     ctl = ReticController(hass, entry)
     data["controller"] = ctl
+    entry.runtime_data = ctl
     await ctl.start()
     try:
         await panel_custom.async_register_panel(
             hass, webcomponent_name="predictive-retic-panel",
             frontend_url_path=DOMAIN, sidebar_title="Predictive Retic",
-            sidebar_icon="mdi:sprinkler-variant", module_url="/predictive_retic_assets/panel.js?v=0.2.3",
+            sidebar_icon="mdi:sprinkler-variant", module_url="/predictive_retic_assets/panel.js?v=0.3.0",
             require_admin=True, config={}
         )
+        await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     except Exception:
         await ctl.close()
+        frontend.async_remove_panel(hass, DOMAIN)
         data.pop("controller", None)
         raise
 
@@ -52,6 +56,8 @@ async def async_unload_entry(hass, entry):
     data = hass.data[DOMAIN]
     ctl = data.get("controller")
     if ctl and not await ctl.close():
+        return False
+    if not await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
         return False
     data.pop("controller", None)
     frontend.async_remove_panel(hass, DOMAIN)
@@ -94,6 +100,20 @@ async def ws_configure_weather(hass, connection, msg):
             connection.send_result(msg["id"], await ctl.configure_weather(msg["sources"], msg["mode"]))
         except (ValueError, TypeError, KeyError, AttributeError) as exc:
             connection.send_error(msg["id"], "invalid_config", str(exc))
+
+@websocket_api.websocket_command({
+    vol.Required("type"): "predictive_retic/mode",
+    vol.Required("key"): vol.In(("enabled", "predictive")),
+    vol.Required("enabled"): bool,
+})
+@websocket_api.async_response
+async def ws_mode(hass, connection, msg):
+    if ctl := _controller(hass, connection, msg):
+        try:
+            await ctl.set_mode(msg["key"], msg["enabled"])
+            connection.send_result(msg["id"], ctl.snapshot())
+        except ValueError as exc:
+            connection.send_error(msg["id"], "invalid_mode", str(exc))
 
 @websocket_api.websocket_command({vol.Required("type"): "predictive_retic/refresh"})
 @websocket_api.async_response

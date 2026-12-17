@@ -7,6 +7,7 @@ import logging
 from datetime import datetime, timedelta, timezone
 
 from homeassistant.core import callback
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.event import async_track_time_change, async_track_state_change_event
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
@@ -43,6 +44,9 @@ class ReticController:
         self.data = {"config": {**defaults(), "name": entry.title}, "samples": [], "events": [], "runs": [], "active": [], "starts": {}, "last_slot": "", "legacy_imports": 0}
         self.lock = asyncio.Lock()
         self.update_lock = asyncio.Lock()
+        self.mode_lock = asyncio.Lock()
+        self.mode_listeners = set()
+        self.mode_entities = {}
         self.task = None
         self.refresh_task = None
         self.unsubs = []
@@ -61,6 +65,89 @@ class ReticController:
     @property
     def config(self):
         return self.data["config"]
+
+    @callback
+    def notify_modes(self):
+        for listener in tuple(self.mode_listeners):
+            try:
+                listener()
+            except Exception:
+                _LOG.exception("Unable to refresh a Retic mode entity")
+
+    @callback
+    def subscribe_mode(self, name, entity):
+        self.mode_entities[name] = entity.entity_id
+        self.mode_listeners.add(entity.async_write_ha_state)
+
+        def remove():
+            self.mode_listeners.discard(entity.async_write_ha_state)
+            self.mode_entities.pop(name, None)
+        return remove
+
+    def validate_mappings(self, cfg, include_probes=True, check_exists=True):
+        entities = list(cfg["weather_sources"]) + [cfg[x] for x in ("rain_forecast","rain_actual","interlock","master") if cfg[x]]
+        if include_probes:
+            entities.extend(s for a in cfg["areas"] for s in a["sensors"])
+        entities.extend(z["valve"] for z in cfg["zones"])
+        missing = [s for s in entities if not self.hass.states.get(s)]
+        if check_exists and missing:
+            raise ValueError("Unknown entities: " + ", ".join(missing))
+        registry = er.async_get(self.hass)
+        for s in [z["valve"] for z in cfg["zones"]] + [cfg["master"], cfg["interlock"]]:
+            entry = registry.async_get(s) if s else None
+            if s and (s in self.mode_entities.values() or (entry and entry.platform == DOMAIN)):
+                raise ValueError("The integration's mode switches cannot be used as valve, master or interlock")
+
+    async def set_mode(self, key, enabled):
+        """Native HA switches and the panel share these persisted settings.
+
+        OFF takes precedence over edits and interrupts owned watering. Changing
+        predictive mode during a run affects the next plan, not open valves.
+        """
+        if key not in ("enabled", "predictive") or type(enabled) is not bool:
+            raise ValueError("Invalid retic mode")
+        async with self.mode_lock:
+            if self.closed:
+                raise ValueError("Predictive Retic is not loaded")
+            if key == "enabled" and not enabled:
+                # Change the live permission before waiting for storage.
+                self.config["enabled"] = False
+                self.notify_modes()
+                try:
+                    async with self.lock:
+                        self.config["enabled"] = False
+                        await self.save()
+                finally:
+                    await self.stop(return_snapshot=False)
+                    if not self.data["active"]:
+                        self.status = "Monitoring"
+                if self.data["active"]:
+                    raise ValueError("Control disabled, but valve shutdown is not confirmed. Check the valves locally.")
+                return
+            if self.config[key] == enabled:
+                return
+            if self.configuring:
+                raise ValueError("Wait for the current settings save to finish")
+            if key == "enabled" and enabled and self.data["active"]:
+                raise ValueError("Resolve the pending valve shutdown first")
+            async with self.lock:
+                cfg = copy.deepcopy(self.config)
+                cfg[key] = enabled
+                cfg = validate_config(cfg)
+                if key == "enabled" and enabled:
+                    self.validate_mappings(cfg, include_probes=cfg["predictive"])
+                # Only the selected mode is changed. A running plan keeps
+                # its original selected runtime and the live master permission.
+                old = self.config[key]
+                self.config[key] = enabled
+                try:
+                    await self.save()
+                except Exception:
+                    self.config[key] = old
+                    raise
+            self.notify_modes()
+            if not self.task or self.task.done():
+                self.status = "Scheduled" if self.config["enabled"] else "Monitoring"
 
     def state(self, entity):
         obj = self.hass.states.get(entity) if entity else None
@@ -307,15 +394,16 @@ class ReticController:
             raise ValueError("Stop the current watering run before changing settings")
         if self.data["active"]:
             raise ValueError("Resolve the pending valve shutdown first")
+        # Settings forms may be stale after an external HA automation toggles
+        # a native mode switch. Never let a settings save override those modes.
+        value=copy.deepcopy(value)
+        value.update(enabled=self.config["enabled"], predictive=self.config["predictive"])
         cfg=validate_config(value)
-        # Reject accidentally selected non-existent entities at configuration time.
-        entities=list(cfg["weather_sources"])+[cfg[x] for x in ("rain_forecast","rain_actual","interlock","master") if cfg[x]]
-        entities.extend(s for a in cfg["areas"] for s in a["sensors"])
-        entities.extend(z["valve"] for z in cfg["zones"])
-        missing=[s for s in entities if not self.hass.states.get(s)]
-        if missing:
-            raise ValueError("Unknown entities: "+", ".join(missing))
+        self.validate_mappings(cfg)
         async with self.lock:
+            cfg["enabled"]=self.config["enabled"]
+            cfg["predictive"]=self.config["predictive"]
+            cfg=validate_config(cfg)
             self.data["config"]=cfg
             await self.save()
         self.bind_valves()
@@ -375,7 +463,7 @@ class ReticController:
                            for s in live["weather"]["sources"]]
         weather_entities = [{"entity": state.entity_id, "name": state.attributes.get("friendly_name") or state.entity_id, "state": state.state}
                             for state in self.hass.states.async_all("weather")]
-        return {"weather_entities":weather_entities,"weather_days":daily_strip(providers,self.config["weather_mode"],now),"weather_sources":weather_sources,"config":self.config,"live":live,"plan":plan,"status":self.status,"error":self.error,"sample_count":len(self.data["samples"]),"imported":self.data["legacy_imports"],"history":history,"runs":self.data["runs"][-30:][::-1],"forecast_time":self.forecast_time,"active":bool(self.data["active"]),"last_slot":self.data["last_slot"]}
+        return {"mode_entities":dict(self.mode_entities),"weather_entities":weather_entities,"weather_days":daily_strip(providers,self.config["weather_mode"],now),"weather_sources":weather_sources,"config":self.config,"live":live,"plan":plan,"status":self.status,"error":self.error,"sample_count":len(self.data["samples"]),"imported":self.data["legacy_imports"],"history":history,"runs":self.data["runs"][-30:][::-1],"forecast_time":self.forecast_time,"active":bool(self.data["active"]),"last_slot":self.data["last_slot"]}
 
     async def switch(self,entity,on):
         await asyncio.wait_for(self.hass.services.async_call("switch","turn_on" if on else "turn_off",{"entity_id":entity},blocking=True),timeout=15)
@@ -391,6 +479,8 @@ class ReticController:
             if entity not in self.data["active"]:
                 self.data["active"].append(entity)
                 await self.save() # Persist ownership BEFORE turning on.
+        if not self.config["enabled"] or not self.interlock_ok():
+            raise RuntimeError("Control disabled before valve activation")
         await self.switch(entity,True)
 
     async def stop_owned(self):
@@ -439,27 +529,30 @@ class ReticController:
         try:
             self.status="Checking conditions"
             await self.refresh()
-            cfg=self.config
+            cfg=copy.deepcopy(self.config)
             self.plan=make_plan(cfg,now,self.live(),self.examples,self.active_forecast(now),self.forecast_rain(now))
-            if not cfg["enabled"] or not self.interlock_ok():
+            if not self.config["enabled"] or not self.interlock_ok():
                 self.status="Skipped: disabled or interlock off";return
             if self.plan.get("rain") is None or self.plan["rain"]>=cfg["rain_limit"]:
                 self.status="Skipped: rain limit or missing forecast";return
+            self.validate_mappings(cfg, include_probes=False, check_exists=False)
             all_switches=[z["valve"] for z in cfg["zones"]]+([cfg["master"]] if cfg["master"] else [])
             if any(self.state(s)!="off" for s in all_switches):
                 self.status="Skipped: valve/master not confirmed off";return
-            plans=[z for z in self.plan.get("zones",[]) if z["minutes"]>0 and self.plan["areas"][z["area"]]["examples"]>=3]
+            if self.plan.get("runtime_limit_exceeded"):
+                self.status="Skipped: total runtime exceeds 120 minutes";return
+            plans=[{**z,"minutes":z["eligible_minutes"]} for z in self.plan.get("zones",[]) if z["eligible_minutes"]>0]
             if not plans:
-                self.status="Skipped: no watering required or fewer than 3 accepted learning days";return
+                self.status=("Skipped: no watering required or fewer than 3 accepted learning days"
+                             if cfg["predictive"] else "Skipped: no eligible fixed runtime");return
             if sum(z["minutes"] for z in plans)>120:
                 self.status="Skipped: total runtime exceeds 120 minutes";return
             for z in plans:
-                if not cfg["enabled"] or not self.interlock_ok():
+                if not self.config["enabled"] or not self.interlock_ok():
                     raise RuntimeError("Control interlock opened")
                 if any(self.state(s)!="off" for s in all_switches):
                     raise RuntimeError("Another valve or master is not confirmed off")
-                area=self.live()["areas"][z["area"]]
-                if area["moisture"] is None:
+                if cfg["predictive"] and self.live()["areas"][z["area"]]["moisture"] is None:
                     continue
                 self.status=f"Watering {z['name']}"
                 await self.own_and_on(z["valve"])
@@ -488,7 +581,7 @@ class ReticController:
             if self.data["active"]:
                 await self.stop_owned()
 
-    async def stop(self):
+    async def stop(self, return_snapshot=True):
         if self.task and not self.task.done():
             self.task.cancel()
             try:
@@ -497,7 +590,7 @@ class ReticController:
                 pass
         if self.data["active"]:
             await self.stop_owned()
-        return self.snapshot()
+        return self.snapshot() if return_snapshot else None
 
     async def close(self):
         self.closed=True
@@ -511,7 +604,7 @@ class ReticController:
                 await self.refresh_task
             except asyncio.CancelledError:
                 pass
-        await self.stop()
+        await self.stop(return_snapshot=False)
         if self.data["active"]:
             return False
         await self.save()
