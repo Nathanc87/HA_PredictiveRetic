@@ -3,6 +3,10 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import csv
+import json
+import os
+import tempfile
 import logging
 from datetime import datetime, timedelta, timezone
 
@@ -19,6 +23,59 @@ from .weather import combine, condition, merge_forecasts, conservative_rain, dai
 
 _LOG = logging.getLogger(__name__)
 DOMAIN = "predictive_retic"
+CSV_FILENAME = "predictive_retic_integration.csv"
+CSV_HEADERS = ("record_type", "timestamp_utc", "source", "area_id", "zone_id", "zone_name",
+               "valve_entity", "valve_state", "runtime_minutes", "moisture_percent",
+               "watering_active", "moisture_sensor_entities", "moisture_sensor_values_json",
+               "weather_temperature_c", "weather_humidity_percent", "weather_wind_kmh",
+               "weather_rain_mm", "weather_condition")
+
+
+def export_learning_csv(path, data):
+    """Atomically export the retained training history, events and completed runs.
+
+    The CSV is a backup/inspection copy. HA .storage remains authoritative.
+    """
+    from datetime import datetime as _datetime, timezone as _timezone
+
+    def utc(t):
+        return _datetime.fromtimestamp(t, _timezone.utc).isoformat() if t is not None else ""
+
+    directory = os.path.dirname(path)
+    fd, temporary = tempfile.mkstemp(prefix=".predictive_retic_", suffix=".csv", dir=directory)
+    try:
+        with os.fdopen(fd, "w", newline="", encoding="utf-8") as handle:
+            writer = csv.DictWriter(handle, fieldnames=CSV_HEADERS)
+            writer.writeheader()
+            for sample in data.get("samples", []):
+                weather = sample.get("weather") or {}
+                for area_id, area in (sample.get("areas") or {}).items():
+                    writer.writerow({"record_type": "moisture_weather_sample",
+                        "timestamp_utc": utc(sample.get("t")), "source": sample.get("source", ""),
+                        "area_id": area_id, "moisture_percent": area.get("moisture"),
+                        "watering_active": area.get("watering"),
+                        "moisture_sensor_entities": ";".join(area.get("sources") or []),
+                        "moisture_sensor_values_json": json.dumps(area.get("probes") or {}, sort_keys=True),
+                        "weather_temperature_c": weather.get("temperature"),
+                        "weather_humidity_percent": weather.get("humidity"),
+                        "weather_wind_kmh": weather.get("wind"),
+                        "weather_rain_mm": weather.get("rain"),
+                        "weather_condition": weather.get("condition")})
+            for event in data.get("events", []):
+                writer.writerow({"record_type": "valve_event", "timestamp_utc": utc(event.get("t")),
+                    "area_id": event.get("area"), "zone_id": event.get("zone"),
+                    "valve_entity": event.get("valve"), "valve_state": event.get("state")})
+            for run in data.get("runs", []):
+                writer.writerow({"record_type": "completed_run", "timestamp_utc": utc(run.get("t")),
+                    "zone_id": run.get("zone"), "zone_name": run.get("name"),
+                    "runtime_minutes": run.get("minutes")})
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
 
 
 def convert(value, unit, kind):
@@ -203,12 +260,29 @@ class ReticController:
 
     async def save(self):
         await self.store.async_save(self.data)
+        # Snapshot while callers hold self.lock. Never block HA event loop with disk I/O.
+        snapshot = {"samples": copy.deepcopy(self.data.get("samples", [])),
+                    "events": copy.deepcopy(self.data.get("events", [])),
+                    "runs": copy.deepcopy(self.data.get("runs", []))}
+        try:
+            await self.hass.async_add_executor_job(
+                export_learning_csv, self.hass.config.path(CSV_FILENAME), snapshot)
+        except OSError:
+            _LOG.exception("Unable to update /config/%s; HA storage is still saved", CSV_FILENAME)
 
     async def start(self):
         saved = await self.store.async_load()
         if saved:
             self.data.update(saved)
         self.data["config"] = validate_config(self.data["config"])
+        # Ensure a header-bearing CSV exists even before the first hourly sample.
+        try:
+            await self.hass.async_add_executor_job(
+                export_learning_csv, self.hass.config.path(CSV_FILENAME),
+                {"samples": self.data.get("samples", []), "events": self.data.get("events", []),
+                 "runs": self.data.get("runs", [])})
+        except OSError:
+            _LOG.exception("Unable to initialize /config/%s", CSV_FILENAME)
         # Only recover switches that the integration itself recorded owning.
         if self.data["active"]:
             self.status = "Recovering interrupted run"
