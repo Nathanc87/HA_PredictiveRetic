@@ -42,7 +42,7 @@ def average(values):
 
 def defaults():
     return {
-        "name": "Garden", "weather": "", "rain_forecast": "", "rain_actual": "",
+        "name": "Garden", "weather": "", "weather_sources": [], "weather_mode": "average", "rain_forecast": "", "rain_actual": "",
         "interlock": "", "master": "", "enabled": False,
         "days": [2, 5], "time": "06:30", "rain_limit": 4.0,
         "stale_hours": 48, "settle_hours": 12, "areas": [], "zones": [],
@@ -76,7 +76,15 @@ def validate_config(config):
         if not isinstance(value, str) or "." not in value or value.split(".", 1)[0] not in domains or any(ch not in "abcdefghijklmnopqrstuvwxyz0123456789_." for ch in value):
             raise ValueError(f"Select a valid {'/'.join(domains)} entity")
         return value
-    c["weather"] = entity(c["weather"], ("weather",), optional=True)
+    # Existing 0.1.0 configurations stored a single weather entity.
+    # An explicitly empty new list must not resurrect a removed provider.
+    sources = config.get("weather_sources", [config["weather"]] if config.get("weather") else [])
+    if not isinstance(sources, list) or len(sources) > 5:
+        raise ValueError("Select up to five weather providers")
+    c["weather_sources"] = list(dict.fromkeys(entity(s, ("weather",)) for s in sources if s))
+    if c["weather_mode"] not in ("average", "priority"):
+        raise ValueError("Choose average or priority weather mode")
+    c["weather"] = c["weather_sources"][0] if c["weather_sources"] else ""
     c["rain_forecast"] = entity(c["rain_forecast"], ("sensor",), optional=True)
     c["rain_actual"] = entity(c["rain_actual"], ("sensor",), optional=True)
     c["interlock"] = entity(c["interlock"], ("binary_sensor", "switch", "input_boolean"), optional=True)
@@ -115,7 +123,7 @@ def validate_config(config):
                 raise ValueError(f"Invalid {key} for {z['name']}")
         if z["minimum_minutes"] > z["maximum_minutes"]:
             raise ValueError("Minimum runtime exceeds maximum")
-    if c["enabled"] and (not c["weather"] or not c["zones"]):
+    if c["enabled"] and (not c["weather_sources"] or not c["zones"]):
         raise ValueError("Configure weather and valves before enabling automatic watering")
     return c
 

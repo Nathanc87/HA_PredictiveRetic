@@ -35,7 +35,7 @@ async def async_setup_entry(hass, entry):
         await panel_custom.async_register_panel(
             hass, webcomponent_name="predictive-retic-panel",
             frontend_url_path=DOMAIN, sidebar_title="Predictive Retic",
-            sidebar_icon="mdi:sprinkler-variant", module_url="/predictive_retic_assets/panel.js?v=0.1.0",
+            sidebar_icon="mdi:sprinkler-variant", module_url="/predictive_retic_assets/panel.js?v=0.2.0",
             require_admin=True, config={}
         )
     except Exception:

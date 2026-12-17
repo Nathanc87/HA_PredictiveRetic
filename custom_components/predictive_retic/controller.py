@@ -14,6 +14,8 @@ from homeassistant.util import dt as dt_util
 from .model import (DAY, HOUR, MAX_ROWS, average, defaults, import_legacy, make_plan,
                     next_slots, number, stamp, training_examples, validate_config)
 
+from .weather import combine, condition, merge_forecasts, conservative_rain, daily_strip
+
 _LOG = logging.getLogger(__name__)
 DOMAIN = "predictive_retic"
 
@@ -46,7 +48,8 @@ class ReticController:
         self.unsubs = []
         self.valve_unsub = None
         self.forecast = []
-        self.daily = []
+        self.providers = []
+        self.forecast_key = None
         self.forecast_time = 0
         self.examples = {}
         self.plan = {}
@@ -73,15 +76,26 @@ class ReticController:
 
     def live(self):
         now = dt_util.utcnow()
-        weather = self.hass.states.get(self.config["weather"])
-        attrs = weather.attributes if weather and weather.state not in ("unknown","unavailable") else {}
-        # Do not use stale attributes on unavailable weather entities.
-        w = {
-            "temperature": convert(attrs.get("temperature"), attrs.get("temperature_unit"), "temperature"),
-            "humidity": number(attrs.get("humidity"),0,100),
-            "wind": convert(attrs.get("wind_speed"), attrs.get("wind_speed_unit"), "wind"),
-            "rain": self.read_sensor(self.config["rain_actual"], "rain"),
-        }
+        observations = []
+        sources = []
+        for entity in self.config["weather_sources"]:
+            obj = self.hass.states.get(entity)
+            available = bool(obj and obj.state not in ("unknown", "unavailable"))
+            attrs = obj.attributes if available else {}
+            row = {
+                "temperature": convert(attrs.get("temperature"), attrs.get("temperature_unit"), "temperature"),
+                "humidity": number(attrs.get("humidity"), 0, 100),
+                "wind": convert(attrs.get("wind_speed"), attrs.get("wind_speed_unit"), "wind"),
+                "condition": condition(obj.state) if available else None,
+            }
+            # Check each measurement separately; a provider can lack humidity.
+            valid = available and any(v is not None for v in row.values())
+            sources.append({"entity": entity, "available": valid, **row})
+            if valid:
+                observations.append(row)
+        w = combine(observations, self.config["weather_mode"], ("temperature","humidity","wind"))
+        w["rain"] = self.read_sensor(self.config["rain_actual"], "rain")
+        w["sources"] = sources
         areas = {}
         for a in self.config["areas"]:
             probes = {}
@@ -158,68 +172,90 @@ class ReticController:
         if now.minute==0 and (not self.refresh_task or self.refresh_task.done()):
             self.refresh_task=self.hass.async_create_task(self.refresh(sample=True),name="retic_hourly")
 
-    async def fetch_forecast(self):
-        self.daily, hourly = [], []
-        entity = self.config["weather"]
-        obj=self.hass.states.get(entity) if entity else None
-        if not obj or obj.state in ("unavailable","unknown"):
-            self.forecast=[]; self.forecast_time=0
-            return
-        attrs=obj.attributes
-        for kind, dest in (("hourly",hourly),("daily",self.daily)):
+    def weather_key(self):
+        return (tuple(self.config["weather_sources"]), self.config["weather_mode"])
+
+    async def fetch_source(self, entity):
+        obj = self.hass.states.get(entity)
+        result = {"entity": entity, "hourly": [], "daily": []}
+        if not obj or obj.state in ("unavailable", "unknown"):
+            return result
+        attrs = obj.attributes
+
+        async def fetch(kind):
+            dest = []
             try:
-                res=await asyncio.wait_for(self.hass.services.async_call("weather","get_forecasts",{"entity_id":entity,"type":kind},blocking=True,return_response=True),timeout=15)
-                rows=(res or {}).get(entity,{}).get("forecast",[])
-                for item in rows:
-                    ts=stamp(item.get("datetime"))
+                res = await asyncio.wait_for(self.hass.services.async_call(
+                    "weather", "get_forecasts", {"entity_id": entity, "type": kind},
+                    blocking=True, return_response=True), timeout=15)
+                rows = (res or {}).get(entity, {}).get("forecast", [])
+                for item in rows or []:
+                    ts = stamp(item.get("datetime"))
                     if ts is None:
                         continue
-                    temperature=convert(item.get("temperature"),attrs.get("temperature_unit"),"temperature")
-                    if kind=="daily":
-                        low=convert(item.get("templow"),attrs.get("temperature_unit"),"temperature")
-                        if low is not None and temperature is not None:
-                            temperature=(low+temperature)/2
-                        local=dt_util.as_local(datetime.fromtimestamp(ts,timezone.utc))
-                        start=local.replace(hour=0,minute=0,second=0,microsecond=0)
-                        ts=start.timestamp()
-                        end=(start+timedelta(days=1)).timestamp()
+                    high = convert(item.get("temperature"), attrs.get("temperature_unit"), "temperature")
+                    low = None
+                    temperature = high
+                    if kind == "daily":
+                        low = convert(item.get("templow"), attrs.get("temperature_unit"), "temperature")
+                        if low is not None and high is not None:
+                            temperature = (low + high) / 2
+                        local = dt_util.as_local(datetime.fromtimestamp(ts, timezone.utc))
+                        start = local.replace(hour=0, minute=0, second=0, microsecond=0)
+                        ts, end = start.timestamp(), (start + timedelta(days=1)).timestamp()
                     else:
-                        end=ts+HOUR
-                    dest.append({"start":ts,"end":end,"temperature":temperature,"humidity":number(item.get("humidity"),0,100),"wind":convert(item.get("wind_speed"),attrs.get("wind_speed_unit"),"wind"),"rain":convert(item.get("precipitation"),attrs.get("precipitation_unit"),"rain"),"kind":kind})
+                        end = ts + HOUR
+                    dest.append({"start": ts, "end": end, "temperature": temperature,
+                                 "high": high if kind == "daily" else None, "low": low,
+                                 "humidity": number(item.get("humidity"), 0, 100),
+                                 "wind": convert(item.get("wind_speed"), attrs.get("wind_speed_unit"), "wind"),
+                                 "rain": convert(item.get("precipitation"), attrs.get("precipitation_unit"), "rain"),
+                                 "condition": condition(item.get("condition"))})
             except Exception as exc:
-                _LOG.debug("Retic %s forecast unavailable: %s",kind,exc)
-        # Hourly rows win when both cover a timestamp; daily fills the rest.
-        self.forecast=sorted(hourly,key=lambda p:p["start"])+sorted(self.daily,key=lambda p:p["start"])
-        self.forecast_time=dt_util.utcnow().timestamp() if self.forecast else 0
+                _LOG.debug("Retic %s %s forecast unavailable: %s", entity, kind, exc)
+            return dest
+
+        result["hourly"], result["daily"] = await asyncio.gather(fetch("hourly"), fetch("daily"))
+        return result
+
+    async def fetch_forecast(self):
+        # Fetch providers independently so an unsupported or failed forecast
+        # service on one entity cannot discard the others.
+        key = self.weather_key()
+        providers = await asyncio.gather(*(self.fetch_source(e) for e in key[0]))
+        forecast = merge_forecasts(providers, key[1])
+        # A settings update may have occurred while requests were in flight.
+        if key == self.weather_key():
+            self.providers = providers
+            self.forecast = forecast
+            self.forecast_key = key
+            self.forecast_time = dt_util.utcnow().timestamp() if forecast else 0
+
+    def valid_providers(self, now):
+        if self.forecast_key != self.weather_key() or not self.forecast_time:
+            return []
+        if now.timestamp() - self.forecast_time > 2*HOUR:
+            return []
+        # Exclude providers that have since gone unavailable. Their last
+        # forecast cannot be treated as a successful fresh response.
+        return [p for p in self.providers if self.state(p["entity"]) not in ("unknown", "unavailable")]
+
+    def active_forecast(self, now):
+        providers = self.valid_providers(now)
+        if len(providers) == len(self.providers) and providers:
+            return self.forecast
+        return merge_forecasts(providers, self.config["weather_mode"])
 
     def forecast_rain(self, now):
-        if not self.config["weather"]:
+        if not self.config["weather_sources"]:
             return None
-        slot=next_slots(now.replace(second=0,microsecond=0),self.config["days"],self.config["time"],inclusive=True)[0]
-        # Preserve the user's existing daily rain sensor if selected.
-        if slot.date()==now.date() and self.config["rain_forecast"]:
-            return self.read_sensor(self.config["rain_forecast"],"rain")
-        if not self.forecast_time or now.timestamp()-self.forecast_time>2*HOUR:
-            return None
-        midnight=slot.replace(hour=0,minute=0,second=0,microsecond=0)
-        start,end=midnight.timestamp(),(midnight+timedelta(days=1)).timestamp()
-        for row in self.daily:
-            if row["start"]<=start<row["end"] and row["rain"] is not None:
-                return row["rain"]
-        # Hourly-only providers: total the 24 hours from the scheduled run,
-        # and require full coverage rather than substituting 0 for missing rain.
-        start=slot.timestamp()
-        end=start+DAY
-        rows={r["start"]:r for r in self.forecast if r["kind"]=="hourly" and r["start"]<end and r["end"]>start}
-        if not rows or any(r["rain"] is None for r in rows.values()):
-            return None
-        coverage=sorted((max(start,r["start"]),min(end,r["end"]),r["rain"]*(min(end,r["end"])-max(start,r["start"]))/HOUR) for r in rows.values())
-        cursor=start; total=0
-        for a,b,rain in coverage:
-            if abs(a-cursor)>2:
-                return None
-            cursor=b; total+=rain
-        return round(total,2) if cursor>=end-2 else None
+        slot = next_slots(now.replace(second=0,microsecond=0),self.config["days"],self.config["time"],inclusive=True)[0]
+        sensor = self.read_sensor(self.config["rain_forecast"], "rain") if slot.date()==now.date() and self.config["rain_forecast"] else None
+        midnight = slot.replace(hour=0,minute=0,second=0,microsecond=0)
+        # All valid weather sources + optional rain sensor are considered.
+        # A wet forecast is never averaged down by a dry provider.
+        return conservative_rain(self.valid_providers(now), midnight.timestamp(),
+                                 (midnight+timedelta(days=1)).timestamp(), slot.timestamp(), sensor)
 
     async def refresh(self,sample=False):
         async with self.update_lock:
@@ -243,7 +279,7 @@ class ReticController:
             now=dt_util.now()
             live=self.live()
             rain=self.forecast_rain(now)
-            self.plan=make_plan(cfg,now,live,self.examples,self.forecast,rain)
+            self.plan=make_plan(cfg,now,live,self.examples,self.active_forecast(now),rain)
             if not self.task or self.task.done():
                 if self.status in ("Initializing","Monitoring","Scheduled") or not cfg["enabled"]:
                     self.status="Monitoring" if not cfg["enabled"] else "Scheduled"
@@ -266,7 +302,7 @@ class ReticController:
             raise ValueError("Resolve the pending valve shutdown first")
         cfg=validate_config(value)
         # Reject accidentally selected non-existent entities at configuration time.
-        entities=[cfg[x] for x in ("weather","rain_forecast","rain_actual","interlock","master") if cfg[x]]
+        entities=list(cfg["weather_sources"])+[cfg[x] for x in ("rain_forecast","rain_actual","interlock","master") if cfg[x]]
         entities.extend(s for a in cfg["areas"] for s in a["sensors"])
         entities.extend(z["valve"] for z in cfg["zones"])
         missing=[s for s in entities if not self.hass.states.get(s)]
@@ -304,10 +340,15 @@ class ReticController:
         live=self.live()
         # Recalculate the display from current probes between hourly learning updates.
         now=dt_util.now()
-        plan=make_plan(self.config,now,live,self.examples,self.forecast,self.forecast_rain(now))
+        plan=make_plan(self.config,now,live,self.examples,self.active_forecast(now),self.forecast_rain(now))
         cutoff=now.timestamp()-7*DAY
         history=[{"t":r["t"],"areas":{aid:a.get("moisture") for aid,a in r["areas"].items()},"weather":r.get("weather",{})} for r in self.data["samples"] if r["t"]>=cutoff]
-        return {"config":self.config,"live":live,"plan":plan,"status":self.status,"error":self.error,"sample_count":len(self.data["samples"]),"imported":self.data["legacy_imports"],"history":history,"runs":self.data["runs"][-30:][::-1],"forecast_time":self.forecast_time,"active":bool(self.data["active"]),"last_slot":self.data["last_slot"]}
+        providers = self.valid_providers(now)
+        provider_index = {p["entity"]: p for p in providers}
+        weather_sources = [{**s, "hourly": len(provider_index.get(s["entity"], {}).get("hourly", [])),
+                            "daily": len(provider_index.get(s["entity"], {}).get("daily", []))}
+                           for s in live["weather"]["sources"]]
+        return {"weather_days":daily_strip(providers,self.config["weather_mode"],now),"weather_sources":weather_sources,"config":self.config,"live":live,"plan":plan,"status":self.status,"error":self.error,"sample_count":len(self.data["samples"]),"imported":self.data["legacy_imports"],"history":history,"runs":self.data["runs"][-30:][::-1],"forecast_time":self.forecast_time,"active":bool(self.data["active"]),"last_slot":self.data["last_slot"]}
 
     async def switch(self,entity,on):
         await asyncio.wait_for(self.hass.services.async_call("switch","turn_on" if on else "turn_off",{"entity_id":entity},blocking=True),timeout=15)
@@ -372,7 +413,7 @@ class ReticController:
             self.status="Checking conditions"
             await self.refresh()
             cfg=self.config
-            self.plan=make_plan(cfg,now,self.live(),self.examples,self.forecast,self.forecast_rain(now))
+            self.plan=make_plan(cfg,now,self.live(),self.examples,self.active_forecast(now),self.forecast_rain(now))
             if not cfg["enabled"] or not self.interlock_ok():
                 self.status="Skipped: disabled or interlock off";return
             if self.plan.get("rain") is None or self.plan["rain"]>=cfg["rain_limit"]:

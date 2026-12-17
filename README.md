@@ -5,7 +5,7 @@ existing valves, moisture probes and weather sources, and monitor a dedicated
 sidebar dashboard. No templates, helpers, Lovelace YAML or external cloud
 service are needed.
 
-**Version 0.1.0 — initial monitoring-first release.** The planning engine has
+**Version 0.2.0 — multi-source weather and seven-day forecast.** The planning engine has
 unit tests, but the integration has not yet been tested against a running Home
 Assistant installation or real irrigation hardware.
 
@@ -27,15 +27,43 @@ Manual installation: copy `custom_components/predictive_retic` into
 
 ## Dashboard
 
-- **Overview:** current averaged moisture, measured seven-day history, no-watering
+- **Overview:** seven-day weather outlook with condition icons, temperatures and rainfall, source availability, current averaged moisture, measured seven-day history, no-watering
   projection through the following allowed watering day, estimated drying rate,
   weather-match count, confidence label and suggested minutes per valve.
-- **Settings:** assign weather, optional today rain forecast and hourly measured
+- **Settings:** assign up to five ordered weather sources, choose average or priority/failover, optional today rain forecast and hourly measured
   rain sensors, optional control interlock and master/pump switch, allowed days,
   start time, moisture areas, probe freshness, settling period, moisture targets,
   zone sequence, runtime limits and provisional gain.
 - **Learning data:** import your original hourly `retic_learning.csv` into
   two chosen areas, see recorded valve runs, and export raw records as JSON.
+
+### Multi-source weather
+
+Existing single-weather configurations migrate automatically. Add weather
+entities under **Settings → Weather sources** and arrange them in priority order.
+In **Average** mode, each valid provider contributes equally to each available
+temperature, humidity and wind value (with normalized units). In **Priority**
+mode, the first valid value for each measurement is used; missing fields and
+unavailable entities fall back to the next provider. For forecast intervals,
+each source contributes its hourly forecast when available, with daily values
+filling missing fields. Condition icons follow the majority vote in average mode
+(primary breaks ties) or the first valid condition in priority mode.
+
+The seven-day outlook shows local calendar days and high/low estimates where
+provided. Hourly-only ranges may represent a partial day. A missing forecast
+is shown as unknown, never as a sunny day or zero rainfall. Providers are
+queried independently; unsupported forecast types do not fail other providers.
+Forecast results older than two hours are not used.
+
+For watering permission, **rain is intentionally not averaged**. The integration
+uses the largest valid rainfall total across providers, considering complete
+calendar-day or complete 24-hour forecasts from the scheduled start. The optional
+today-rain sensor participates in the same conservative comparison. A partial
+hourly forecast is not treated as a complete zero-rain forecast; separate
+incomplete sources are not stitched together to authorize watering. If no
+complete rainfall total or valid configured rain sensor is available, automatic
+watering is blocked. Forecasts can still be inaccurate, so retain the existing
+interlock and independent hardware safeguards.
 
 ### Learning and planning
 
