@@ -335,10 +335,11 @@ class ReticController:
             return self.forecast
         return merge_forecasts(providers, self.config["weather_mode"])
 
-    def forecast_rain(self, now):
+    def forecast_rain(self, now, evening=False):
         if not self.config["weather_sources"]:
             return None
-        slot = next_slots(now.replace(second=0,microsecond=0),self.config["days"],self.config["time"],inclusive=True)[0]
+        slot = (now.replace(second=0, microsecond=0) if evening else
+                next_slots(now.replace(second=0,microsecond=0),self.config["days"],self.config["time"],inclusive=True)[0])
         sensor = self.read_sensor(self.config["rain_forecast"], "rain") if slot.date()==now.date() and self.config["rain_forecast"] else None
         midnight = slot.replace(hour=0,minute=0,second=0,microsecond=0)
         # All valid weather sources + optional rain sensor are considered.
@@ -537,7 +538,7 @@ class ReticController:
             self.status="Checking conditions"
             await self.refresh()
             cfg=copy.deepcopy(self.config)
-            self.plan=make_plan(cfg,now,self.live(),self.examples,self.active_forecast(now),self.forecast_rain(now))
+            self.plan=make_plan(cfg,now,self.live(),self.examples,self.active_forecast(now),self.forecast_rain(now, evening=evening))
             if not self.config["enabled"] or not self.interlock_ok():
                 self.status="Skipped: disabled or interlock off";return
             if self.plan.get("rain") is None or self.plan["rain"]>=cfg["rain_limit"]:
@@ -546,7 +547,7 @@ class ReticController:
             all_switches=[z["valve"] for z in cfg["zones"]]+([cfg["master"]] if cfg["master"] else [])
             if any(self.state(s)!="off" for s in all_switches):
                 self.status="Skipped: valve/master not confirmed off";return
-            if self.plan.get("runtime_limit_exceeded"):
+            if not evening and self.plan.get("runtime_limit_exceeded"):
                 self.status="Skipped: total runtime exceeds 120 minutes";return
             if evening:
                 live_areas=self.live()["areas"]
