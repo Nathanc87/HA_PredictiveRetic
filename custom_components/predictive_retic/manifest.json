@@ -1,0 +1,14 @@
+{
+  "domain": "predictive_retic",
+  "name": "Predictive Retic",
+  "version": "0.1.0",
+  "config_flow": true,
+  "dependencies": ["frontend", "http", "websocket_api"],
+  "after_dependencies": ["weather"],
+  "documentation": "https://github.com/Nathanc87/HA_PredictiveRetic",
+  "issue_tracker": "https://github.com/Nathanc87/HA_PredictiveRetic/issues",
+  "codeowners": ["@Nathanc87"],
+  "iot_class": "local_polling",
+  "requirements": [],
+  "integration_type": "hub"
+}

@@ -1,0 +1,167 @@
+const esc = v => String(v ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const num = (v, digits=1) => v == null || !Number.isFinite(Number(v)) ? "—" : Number(v).toFixed(digits).replace(/\.0+$/,"");
+const date = v => v ? new Date(v*1000).toLocaleString([], {weekday:"short", day:"numeric", month:"short", hour:"2-digit", minute:"2-digit"}) : "—";
+const id = () => "a"+Math.random().toString(36).slice(2,10);
+const colors = ["#16a085", "#3688e5", "#aa78d8", "#e49c39", "#e06473", "#8aa849"];
+const clone = x => JSON.parse(JSON.stringify(x));
+class PredictiveReticPanel extends HTMLElement {
+  constructor() {
+    super(); this.attachShadow({mode:"open"}); this.tab="overview"; this.busy=false; this.notice="";
+    this.shadowRoot.addEventListener("click", e => this.click(e));
+    this.shadowRoot.addEventListener("change", e => this.change(e));
+    this.shadowRoot.addEventListener("input", e => this.change(e));
+  }
+  set hass(hass) {
+    this._hass=hass;
+    if (!this.loaded && !this.busy) this.load();
+  }
+  set narrow(v) { this._narrow=v; }
+  connectedCallback() {
+    this.render();
+    this.timer=setInterval(()=>{if(this.tab==="overview" && !this.busy) this.load();},30000);
+    this.resize=new ResizeObserver(()=>this.draw()); this.resize.observe(this);
+  }
+  disconnectedCallback() { clearInterval(this.timer); this.resize?.disconnect(); }
+  async call(type, data={}) { return this._hass.callWS({type:"predictive_retic/"+type,...data}); }
+  async load(type="get") {
+    if (!this._hass || this.busy) return;
+    this.busy=true;
+    try { this.data=await this.call(type); this.loaded=true; }
+    catch(e) { this.notice=e.message || String(e); }
+    finally { this.busy=false; this.render(); }
+  }
+  options(domains, val, optional=true, multi=false) {
+    let entries=Object.entries(this._hass?.states||{}).filter(([key])=>domains.includes(key.split(".")[0]));
+    // Show moisture sensors first, but allow any numeric sensor.
+    entries.sort((a,b)=> (a[1].attributes?.device_class==="moisture"?0:1)-(b[1].attributes?.device_class==="moisture"?0:1) || (a[1].attributes?.friendly_name||a[0]).localeCompare(b[1].attributes?.friendly_name||b[0]));
+    const selected=multi?val||[]:[val];
+    for(const key of selected) if(key && !entries.some(e=>e[0]===key)) entries.unshift([key,{attributes:{friendly_name:"Unavailable mapping"}}]);
+    return (!multi?'<option value="">'+(optional?'Not assigned':'Select entity')+'</option>':"")+entries.map(([key,s])=>'<option value="'+esc(key)+'" '+(selected.includes(key)?"selected":"")+'>'+esc((s.attributes?.friendly_name||key)+" · "+key)+'</option>').join("");
+  }
+  field(label,path,type="text",extra="") {
+    const v=this.value(path);
+    return '<label>'+esc(label)+'<input data-path="'+esc(path)+'" type="'+type+'" value="'+esc(v)+'" '+extra+'></label>';
+  }
+  select(label,path,domains,optional=true,multi=false) {
+    return '<label>'+esc(label)+'<select data-path="'+esc(path)+'" '+(multi?'multiple size="5"':'')+'>'+this.options(domains,this.value(path),optional,multi)+'</select></label>';
+  }
+  value(path) { return path.split(".").reduce((o,k)=>o?.[k],this.draft); }
+  change(e) {
+    const el=e.target,p=el.dataset?.path;
+    if (p&&this.draft) {
+      let v=el.multiple?Array.from(el.selectedOptions,o=>o.value):el.type==="checkbox"?el.checked:el.type==="number"?Number(el.value):el.value;
+      let parts=p.split("."),key=parts.pop(),o=parts.reduce((a,k)=>a[k],this.draft);o[key]=v;
+    }
+    if(el.dataset?.day!==undefined&&this.draft) {
+      let day=Number(el.dataset.day);this.draft.days=this.draft.days.filter(d=>d!==day);
+      if(el.checked)this.draft.days.push(day);
+    }
+  }
+  async click(e) {
+    const b=e.target.closest("button");if(!b||this.busy)return;
+    const action=b.dataset.action, i=Number(b.dataset.index);
+    if(!action)return;
+    this.notice="";
+    if(action==="tab") { this.tab=b.dataset.tab; if(this.tab==="settings")this.draft=clone(this.data.config);this.render();return; }
+    if(action==="refresh") {await this.load("refresh");return;}
+    if(action==="retry"){await this.load();return;}
+    if(action==="preset") {
+      const c=this.draft;
+      if(c.areas.length||c.zones.length)if(!confirm("Replace the current area and valve layout?"))return;
+      c.enabled=false;c.days=[2,5];c.time="06:30";c.rain_limit=4;
+      c.areas=[
+        {id:"front",name:"Front lawn",sensors:[],minimum:65,fallback_rate:4},
+        {id:"backyard",name:"Backyard",sensors:[],minimum:50,fallback_rate:6}
+      ];
+      c.zones=[["backyard","Backyard","2","backyard"],["front_top","Front top","3","front"],["front_bottom","Front bottom","4","front"]].map(([id,name,n,area])=>({id,name,valve:"",area,minimum_minutes:10,maximum_minutes:25,gain:1}));
+      c.master="";this.notice="Three-zone layout loaded. Assign the local entities and verify the moisture targets and master relay before saving.";this.render();return;
+    }
+    if(action==="add-area"){this.draft.areas.push({id:id(),name:"New area",sensors:[],minimum:60,fallback_rate:5});this.render();return;}
+    if(action==="add-zone"){this.draft.zones.push({id:id(),name:"New zone",valve:"",area:this.draft.areas[0]?.id||"",minimum_minutes:10,maximum_minutes:25,gain:1});this.render();return;}
+    if(action==="remove-area"){const a=this.draft.areas[i];if(this.draft.zones.some(z=>z.area===a.id)){this.notice="Remove or reassign its valves before removing the moisture area.";this.render();return;}this.draft.areas.splice(i,1);this.render();return;}
+    if(action==="remove-zone"){this.draft.zones.splice(i,1);this.render();return;}
+    if(action==="move-up"||action==="move-down"){const j=i+(action==="move-up"?-1:1);if(j>=0&&j<this.draft.zones.length)[this.draft.zones[i],this.draft.zones[j]]=[this.draft.zones[j],this.draft.zones[i]];this.render();return;}
+    if(action==="save") {
+      if (this.draft.enabled&&!this.data.config.enabled&&!confirm("Enable scheduled valve control? Confirm your existing irrigation automation has been disabled, the master relay is correctly configured (if needed), and hardware auto-off is in place.")) return;
+      await this.perform(async()=>{this.data=await this.call("configure",{config:this.draft});this.draft=clone(this.data.config);this.notice="Settings saved.";});return;
+    }
+    if(action==="stop"){await this.perform(async()=>{this.data=await this.call("stop");this.notice=this.data.active?"Shutdown not confirmed. Check the valves locally now.":"Integration-owned valves stopped.";});return;}
+    if(action==="import"){
+      const file=this.shadowRoot.querySelector("#csv")?.files?.[0],front=this.shadowRoot.querySelector("#front")?.value,back=this.shadowRoot.querySelector("#back")?.value;
+      if(!file||file.size>4000000){this.notice="Choose a CSV file up to 4 MB.";this.render();return;}
+      await this.perform(async()=>{const r=await this.call("import",{csv:await file.text(),front,back});this.data=r.snapshot;this.notice=r.added+" hourly rows added; "+r.rejected+" invalid timestamp rows rejected. Duplicate hours skipped.";});return;
+    }
+    if(action==="export"){const days=Number(this.shadowRoot.querySelector("#export-days").value);await this.perform(async()=>{const result=await this.call("export",{days});const url=URL.createObjectURL(new Blob([JSON.stringify(result,null,2)],{type:"application/json"}));let a=document.createElement("a");a.href=url;a.download="predictive_retic_"+days+"d.json";a.click();setTimeout(()=>URL.revokeObjectURL(url),2000);this.notice="Export ready.";});}
+  }
+  async perform(fn) {
+    this.busy=true;
+    try {await fn();}
+    catch(e){this.notice=e.message||String(e);}
+    finally {this.busy=false;this.render();}
+  }
+  render() {
+    const d=this.data;
+    this.shadowRoot.innerHTML=`<style>
+    :host{display:block;min-height:100vh;background:var(--primary-background-color,#f5f7f8);color:var(--primary-text-color,#142b32);font-family:var(--paper-font-body1_-_font-family,Roboto,Arial,sans-serif);font-size:14px}
+    *{box-sizing:border-box} .container{max-width:1280px;margin:auto;padding:26px 26px 60px} .top{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;margin-bottom:22px}
+    h1,h2,h3,p{margin:0} h1{font-size:29px;font-weight:650;letter-spacing:-.7px} h2{font-size:18px;font-weight:600;margin-bottom:14px} h3{font-size:16px;margin-bottom:10px}
+    .subtitle,.muted,.small{color:var(--secondary-text-color,#62767c)} .subtitle{margin-top:6px} .small{font-size:12px;line-height:1.55}.toolbar{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+    .tabs{display:flex;border-bottom:1px solid var(--divider-color,#dce4e5);gap:25px;margin-bottom:20px}.tabs button{border:0;border-bottom:3px solid transparent;background:none;border-radius:0;padding:10px 0;font-weight:550;color:var(--secondary-text-color,#687a80)}.tabs button.active{color:var(--primary-color,#008577);border-color:var(--primary-color,#008577)}
+    button{cursor:pointer;color:var(--primary-text-color,#18333b);border:1px solid var(--divider-color,#cddbdd);background:var(--card-background-color,#fff);font:inherit;border-radius:8px;padding:9px 13px}button:hover{filter:brightness(.96)}button.primary{background:var(--primary-color,#008577);color:var(--text-primary-color,#fff);border-color:transparent}button.danger{border-color:#c75d62;color:#c75d62}button:disabled{opacity:.45;cursor:not-allowed}
+    .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:14px}.card,.section{background:var(--ha-card-background,var(--card-background-color,#fff));border:1px solid var(--divider-color,#dce4e5);border-radius:13px;padding:19px;margin-bottom:15px}.grid .card{margin-bottom:0}
+    .summary{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:17px}.summary .card{margin:0;padding:15px}.stat{font-size:25px;letter-spacing:-.7px;font-weight:600;margin:7px 0 3px}.big{font-size:40px;font-weight:600;letter-spacing:-1.5px;margin:9px 0}.row{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}.dot{width:9px;height:9px;border-radius:50%;display:inline-block;margin-right:7px}.badge{font-size:12px;border-radius:20px;background:var(--secondary-background-color,#eaf2f1);padding:6px 10px}
+    .notice{border:1px solid var(--divider-color,#dce4e5);border-left:4px solid #d79b35;background:var(--card-background-color,#fff);padding:13px 16px;margin:0 0 16px;border-radius:7px;line-height:1.5}.legend{display:flex;gap:16px;flex-wrap:wrap;font-size:12px;margin:7px 0 12px}.line{display:inline-block;width:18px;height:0;border-top:2px dashed currentColor;vertical-align:middle;margin-right:5px}
+    canvas{display:block;width:100%;height:305px}.pair{display:grid;grid-template-columns:1fr 1fr;gap:12px;padding-top:13px;margin-top:12px;border-top:1px solid var(--divider-color,#dce4e5)}.pair strong{display:block;font-size:21px;margin:4px 0}.spaced{margin-bottom:17px}.probe{font-size:12px;overflow-wrap:anywhere;margin-top:6px}
+    table{border-collapse:collapse;width:100%;min-width:490px}th,td{text-align:left;padding:12px 9px;border-bottom:1px solid var(--divider-color,#dce4e5)}td:last-child,th:last-child{text-align:right}th{font-size:12px;color:var(--secondary-text-color,#687a80);font-weight:500}.tablewrap{overflow:auto}tr:last-child td{border:0}.runtime{font-size:20px;font-weight:600}
+    .fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(225px,1fr));gap:15px}.fields label,label{display:flex;flex-direction:column;gap:7px;color:var(--secondary-text-color,#62767c);font-size:13px}input,select{width:100%;min-width:0;border:1px solid var(--divider-color,#ccdada);background:var(--secondary-background-color,#f6f8f8);color:var(--primary-text-color,#142b32);border-radius:7px;min-height:39px;padding:9px;font:inherit}select[multiple]{height:120px}input[type=checkbox]{width:18px;min-height:18px;accent-color:var(--primary-color,#008577)}.check{flex-direction:row;align-items:center;gap:7px;color:var(--primary-text-color,#142b32)}.days{display:flex;gap:13px;flex-wrap:wrap;margin:15px 0}.settings-card{border:1px solid var(--divider-color,#dce4e5);padding:15px;border-radius:9px;margin:12px 0}.empty{text-align:center;padding:48px 12px;color:var(--secondary-text-color,#62767c)}.help{line-height:1.6;margin:8px 0 14px}.error{color:#c75d62}.subtle{font-size:12px}
+    @media(max-width:720px){.container{padding:15px 10px 35px}.summary{grid-template-columns:1fr 1fr}.summary .stat{font-size:21px}.card,.section{padding:14px}h1{font-size:23px}.grid{grid-template-columns:1fr}.tabs{gap:20px}canvas{height:255px}.top{margin-bottom:12px}}
+    </style><div class="container"><div class="top"><div><h1>Predictive Retic</h1><p class="subtitle">Irrigation planning &amp; soil moisture</p></div>${d?'<div class="toolbar"><span class="badge"><span class="dot" style="background:'+(d.config.enabled?"#e49c39":"#16a085")+'"></span>'+(d.config.enabled?"Automatic control":"Monitoring only")+'</span><button data-action="refresh">Refresh forecast</button>'+(d.active?'<button class="danger" data-action="stop">Stop watering</button>':'')+'</div>':""}</div>
+    ${this.notice?'<div class="notice">'+esc(this.notice)+'</div>':""}
+    ${!d?'<div class="section empty">Connecting to Predictive Retic… <button data-action="retry">Retry</button></div>':`<div class="tabs">${[["overview","Overview"],["settings","Settings"],["data","Learning data"]].map(([key,label])=>'<button data-action="tab" data-tab="'+key+'" class="'+(this.tab===key?"active":"")+'">'+label+'</button>').join("")}</div>${this.tab==="overview"?this.overview():this.tab==="settings"?this.settings():this.learning()}`}
+    </div>`;
+    if(this.tab==="overview")requestAnimationFrame(()=>this.draw());
+  }
+  overview() {
+    const d=this.data,p=d.plan,c=d.config,w=d.live.weather;
+    if(!c.areas.length)return '<div class="section empty"><h2>Configure your irrigation system</h2><p class="help">Assign moisture sensors, weather and retic valves. Recording and predictions will start automatically.</p><button class="primary" data-action="tab" data-tab="settings">Open settings</button></div>';
+    return `<div class="summary"><div class="card"><div class="muted">Next watering window</div><div class="stat">${esc(date(p.next))}</div><div class="small">Following: ${esc(date(p.following))}</div></div><div class="card"><div class="muted">Forecast rain</div><div class="stat">${num(p.rain)} mm</div><div class="small">Skip at ${num(c.rain_limit)} mm; unknown blocks watering</div></div><div class="card"><div class="muted">Current weather</div><div class="stat">${num(w.temperature)} °C</div><div class="small">${num(w.humidity,0)}% RH · ${num(w.wind)} km/h wind</div></div><div class="card"><div class="muted">Controller</div><div class="stat" style="font-size:19px">${esc(d.status)}</div><div class="small">${d.sample_count} hourly records</div></div></div>
+    ${d.error?'<div class="notice error">'+esc(d.error)+'</div>':""}
+    <div class="grid spaced">${c.areas.map((a,i)=>{let v=p.areas[a.id]||{},live=d.live.areas[a.id]||{};return `<article class="card"><div class="row"><h3><span class="dot" style="background:${colors[i%colors.length]}"></span>${esc(a.name)}</h3><span class="badge">${esc(v.confidence)}</span></div><div class="big">${num(v.moisture)} <span class="muted" style="font-size:20px">%</span></div><div class="muted">${num(v.rate,2)} pp/day estimated drying</div><div class="pair"><div class="small">Next window<strong>${num(v.at_watering)}%</strong></div><div class="small">Following, no watering<strong>${num(v.predicted)}%</strong></div></div><p class="small">${v.examples||0} accepted drying days · ${v.matches||0} weather matches<br>${esc(v.method)} · minimum ${num(a.minimum)}%</p>${a.sensors.map(s=>'<div class="probe"><span class="muted">'+esc(this._hass?.states?.[s]?.attributes?.friendly_name||s)+'</span> · '+num(live.probes?.[s])+'%'+(live.probes?.[s]==null?' (unavailable/stale)':'')+'</div>').join("")}</article>`;}).join("")}</div>
+    <section class="section"><h2>Moisture history &amp; projection</h2><div class="legend">${c.areas.map((a,i)=>'<span><span class="dot" style="background:'+colors[i%colors.length]+'"></span>'+esc(a.name)+'</span>').join("")}<span><span class="line"></span>Predicted without watering</span></div><canvas id="graph" role="img" aria-label="Measured moisture over seven days and forecast to the following watering day"></canvas><p class="small">Dashed horizontal lines indicate area targets; vertical markers show watering windows. Rain is not credited as moisture. Forecast available through ${esc(date(p.forecast_until))}; missing weather uses current conditions or recent drying.</p></section>
+    <section class="section"><h2>Recommended sequential watering</h2><div class="tablewrap"><table><thead><tr><th>Zone</th><th>Moisture area</th><th>Reason</th><th>Runtime</th></tr></thead><tbody>${p.zones.map(z=>'<tr><td>'+esc(z.name)+'</td><td>'+esc(c.areas.find(a=>a.id===z.area)?.name)+'</td><td>'+esc(z.reason)+'</td><td class="runtime">'+num(z.minutes)+' min</td></tr>').join("")||'<tr><td colspan="4">Assign valves in Settings.</td></tr>'}</tbody></table></div><p class="small">Preview for the next watering window. Control requires at least 3 accepted learning days per area, fresh moisture, safe feedback, rain below limit and interlock permission. Watering gain is provisional until you calibrate it.</p></section>`;
+  }
+  settings() {
+    const c=this.draft||=clone(this.data.config);
+    return `<section class="section"><div class="row"><h2>Controller settings</h2><button data-action="preset">Load three-zone layout</button></div><p class="small help">Assign Home Assistant entities and select allowed watering days. The preset creates a backyard and two front zones, with separate front and rear moisture areas.</p><div class="fields">${this.field("Controller name","name")}${this.select("Weather","weather",["weather"])}${this.select("Today's forecast rainfall (optional)","rain_forecast",["sensor"])}${this.select("Measured rainfall in last hour (optional)","rain_actual",["sensor"])}${this.select("Control permission (optional)","interlock",["binary_sensor","switch","input_boolean"])}${this.select("Master / pump relay (optional)","master",["switch"])}${this.field("Start time","time","time")}${this.field("Rain skip limit (mm)","rain_limit","number",'min=".1" max="100" step=".1"')}${this.field("Maximum probe report age (hours)","stale_hours","number",'min="1" max="168"')}${this.field("Settling time after irrigation (hours)","settle_hours","number",'min="0" max="48"')}</div><div class="days">${["Mon","Tue","Wed","Thu","Fri","Sat","Sun"].map((name,i)=>'<label class="check"><input type="checkbox" data-day="'+i+'" '+(c.days.includes(i)?"checked":"")+'>'+name+'</label>').join("")}</div><label class="check"><input type="checkbox" data-path="enabled" ${c.enabled?"checked":""}>Enable automatic scheduled watering</label><p class="small help">Monitoring is the default. If enabling control, first disable conflicting automations and verify relay mapping and a hardware timeout.</p></section>
+    <section class="section"><div class="row"><h2>Moisture areas</h2><button data-action="add-area">+ Add area</button></div><p class="small help">Multiple valid probes are averaged. A missing or stale probe is excluded; learning rejects changes in sensor combinations.</p>${c.areas.map((a,i)=>`<div class="settings-card"><div class="row"><h3>${esc(a.name)}</h3><button class="danger" data-action="remove-area" data-index="${i}">Remove</button></div><div class="fields">${this.field("Name","areas."+i+".name")}${this.select("Moisture sensors (Ctrl / Cmd to select multiple)","areas."+i+".sensors",["sensor"],false,true)}${this.field("Minimum moisture (%)","areas."+i+".minimum","number",'min="0" max="100" step=".5"')}${this.field("Fallback drying (pp/day)","areas."+i+".fallback_rate","number",'min="0" max="50" step=".1"')}</div></div>`).join("")}</section>
+    <section class="section"><div class="row"><h2>Valves in run order</h2><button data-action="add-zone">+ Add valve</button></div><p class="small help">Zones sharing sensors can use different calibrated gain and runtime limits. They are run one at a time. Suggested gain is provisional.</p>${c.zones.map((z,i)=>`<div class="settings-card"><div class="row"><h3>${i+1}. ${esc(z.name)}</h3><div class="toolbar"><button data-action="move-up" data-index="${i}" ${i===0?"disabled":""}>↑</button><button data-action="move-down" data-index="${i}" ${i===c.zones.length-1?"disabled":""}>↓</button><button class="danger" data-action="remove-zone" data-index="${i}">Remove</button></div></div><div class="fields">${this.field("Name","zones."+i+".name")}${this.select("Valve relay","zones."+i+".valve",["switch"],false)}<label>Moisture area<select data-path="zones.${i}.area"><option value="">Select area</option>${c.areas.map(a=>'<option value="'+esc(a.id)+'" '+(a.id===z.area?"selected":"")+'>'+esc(a.name)+'</option>').join("")}</select></label>${this.field("Minimum runtime (min)","zones."+i+".minimum_minutes","number",'min="1" max="30"')}${this.field("Maximum runtime (min)","zones."+i+".maximum_minutes","number",'min="1" max="30"')}${this.field("Effective watering gain (pp/min)","zones."+i+".gain","number",'min=".1" max="20" step=".1"')}</div></div>`).join("")}</section><button class="primary" data-action="save">Save settings</button>`;
+  }
+  learning() {
+    const d=this.data,c=d.config, opts=c.areas.map(a=>'<option value="'+esc(a.id)+'">'+esc(a.name)+'</option>').join("");
+    return `<section class="section"><h2>Learning records</h2><div class="grid"><div><div class="big">${d.sample_count}</div><div class="muted">Hourly samples retained</div></div><div><div class="big">${d.imported}</div><div class="muted">Imported CSV records</div></div><div><div class="big">${Object.values(d.plan.areas).reduce((n,a)=>n+a.examples,0)}</div><div class="muted">Accepted area-day training examples</div></div></div><p class="help small">Learning uses stable 24-hour intervals outside watering and settling periods. Suspected rain, large probe changes, invalid readings and sensor replacements break training intervals. Similar weather, moisture and recency determine the predicted daily loss. Records are retained locally for up to 3 years by hourly capacity, independently of HA recorder.</p></section>
+    <section class="section"><h2>Import existing retic_learning.csv</h2><p class="help small">Uses the original hourly CSV format. Previously calculated drying rates are ignored; valid observations generate new training intervals. Select which configured area corresponds to each historical column.</p><div class="fields"><label>Front moisture column<select id="front">${opts}</select></label><label>Backyard moisture column<select id="back">${c.areas.slice().reverse().map(a=>'<option value="'+esc(a.id)+'">'+esc(a.name)+'</option>').join("")}</select></label><label>CSV file<input type="file" id="csv" accept=".csv,.txt,text/csv"></label></div><div class="toolbar spaced" style="margin-top:15px"><button class="primary" data-action="import" ${c.areas.length<2?"disabled":""}>Import and retrain</button></div></section>
+    <section class="section"><h2>Export learning data</h2><p class="help small">JSON export includes raw sample values, per-probe data, weather, valve events and recorded runtimes for independent analysis or backup.</p><div class="toolbar"><select id="export-days" style="width:170px"><option value="30">Last 30 days</option><option value="90" selected>Last 90 days</option><option value="365">Last 12 months</option><option value="1098">All retained records</option></select><button data-action="export">Export JSON</button></div></section>
+    <section class="section"><h2>Recent valve runs</h2><div class="tablewrap"><table><thead><tr><th>Time</th><th>Zone</th><th>Duration</th></tr></thead><tbody>${d.runs.map(r=>'<tr><td>'+esc(date(r.t))+'</td><td>'+esc(r.name)+'</td><td>'+num(r.minutes,2)+' min</td></tr>').join("")||'<tr><td colspan="3">No completed valve runs recorded yet.</td></tr>'}</tbody></table></div></section>`;
+  }
+  draw() {
+    const canvas=this.shadowRoot.querySelector("#graph"),d=this.data;if(!canvas||!d)return;
+    const w=canvas.clientWidth,h=canvas.clientHeight;if(!w||!h)return;
+    const scale=window.devicePixelRatio||1;canvas.width=w*scale;canvas.height=h*scale;
+    const ctx=canvas.getContext("2d");ctx.scale(scale,scale);
+    const theme=getComputedStyle(this),muted=theme.getPropertyValue("--secondary-text-color").trim()||"#72868b",grid=theme.getPropertyValue("--divider-color").trim()||"#dce4e5";
+    const l=38,r=w-13,t=15,b=h-33,now=d.live.t,start=now-7*86400,end=Math.max(d.plan.following,now+3600);
+    const x=ts=>l+(ts-start)/(end-start)*(r-l),y=m=>b-m/100*(b-t);
+    ctx.font="11px Roboto, Arial, sans-serif";ctx.fillStyle=muted;
+    ctx.fillStyle=theme.getPropertyValue("--secondary-background-color").trim()||"rgba(120,150,160,.07)";ctx.globalAlpha=.45;ctx.fillRect(x(now),t,r-x(now),b-t);ctx.globalAlpha=1;
+    for(let v=0;v<=100;v+=20){ctx.strokeStyle=grid;ctx.beginPath();ctx.moveTo(l,y(v));ctx.lineTo(r,y(v));ctx.stroke();ctx.fillStyle=muted;ctx.textAlign="right";ctx.fillText(v+"%",l-5,y(v)+4);}
+    ctx.textAlign="center";let count=w<500?4:7;for(let i=0;i<=count;i++){let ts=start+(end-start)*i/count;ctx.fillText(new Date(ts*1000).toLocaleDateString([],{day:"numeric",month:"short"}),x(ts),h-12);}
+    for(let ts of [d.plan.next,d.plan.following]){ctx.strokeStyle=muted;ctx.setLineDash([3,5]);ctx.beginPath();ctx.moveTo(x(ts),t);ctx.lineTo(x(ts),b);ctx.stroke();}ctx.setLineDash([]);
+    ctx.save();ctx.beginPath();ctx.rect(l,t,r-l,b-t);ctx.clip();
+    d.config.areas.forEach((a,i)=>{
+      const color=colors[i%colors.length];ctx.strokeStyle=color;ctx.globalAlpha=.4;ctx.setLineDash([3,5]);ctx.beginPath();ctx.moveTo(l,y(a.minimum));ctx.lineTo(r,y(a.minimum));ctx.stroke();ctx.globalAlpha=1;ctx.setLineDash([]);
+      const draw=(rows,dashed)=>{ctx.strokeStyle=color;ctx.lineWidth=2;ctx.setLineDash(dashed?[6,5]:[]);ctx.beginPath();let last=null;for(let p of rows){if(p.moisture==null){last=null;continue;}if(last==null||(!dashed&&p.t-last>2.5*3600))ctx.moveTo(x(p.t),y(p.moisture));else ctx.lineTo(x(p.t),y(p.moisture));last=p.t;}ctx.stroke();ctx.setLineDash([]);};
+      draw(d.history.map(p=>({t:p.t,moisture:p.areas[a.id]})).concat([{t:now,moisture:d.live.areas[a.id]?.moisture}]),false);draw(d.plan.areas[a.id]?.curve||[],true);
+    });ctx.restore();
+  }
+}
+if(!customElements.get("predictive-retic-panel"))customElements.define("predictive-retic-panel",PredictiveReticPanel);

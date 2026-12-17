@@ -1,0 +1,1 @@
+{"config":{"step":{"user":{"title":"Predictive Retic","description":"Create the controller. Assign sensors, valves and weather in the Predictive Retic sidebar after setup. Automatic watering is off initially.","data":{"name":"Controller name"}}},"abort":{"single_instance_allowed":"Only one controller is supported."}}}
