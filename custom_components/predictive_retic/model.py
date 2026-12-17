@@ -288,6 +288,74 @@ def training_examples(rows, area_id, events=(), settle_hours=12):
     return examples
 
 
+
+def effective_gains(config, rows, runs, events):
+    """Learn effective gain per moisture area from complete watering sessions.
+
+    All valves sharing an area are treated as one session; the observed response
+    is attributed to their combined runtime, never to one particular valve.
+    """
+    result = {}
+    points = sorted(rows, key=lambda r: r["t"])
+    for area in config["areas"]:
+        aid = area["id"]
+        zone_ids = {z["id"] for z in config["zones"] if z["area"] == aid}
+        relevant = sorted((r for r in runs if r.get("zone") in zone_ids
+                           and number(r.get("minutes"), 0.1, MAX_ZONE_MINUTES) is not None
+                           and number(r.get("t")) is not None), key=lambda r: r["t"])
+        sessions = []
+        for run in relevant:
+            start = run["t"] - run["minutes"] * 60
+            if sessions and start - sessions[-1]["end"] <= 45 * 60:
+                sessions[-1]["end"] = max(sessions[-1]["end"], run["t"])
+                sessions[-1]["minutes"] += run["minutes"]
+            else:
+                sessions.append({"start": start, "end": run["t"], "minutes": run["minutes"]})
+        gains = []
+        for session in sessions:
+            start, end = session["start"], session["end"]
+            before = [r for r in points if start - 2*HOUR <= r["t"] <= start
+                      and aid in r.get("areas", {})]
+            after = [r for r in points if end + 2*HOUR <= r["t"] <= end + 12*HOUR
+                     and aid in r.get("areas", {})]
+            if not before or not after:
+                continue
+            pre, post = before[-1], after[0]
+            a, b = pre["areas"][aid], post["areas"][aid]
+            initial, final = number(a.get("moisture"), 0, 100), number(b.get("moisture"), 0, 100)
+            if initial is None or final is None or initial >= 98 or not a.get("sources") or a.get("sources") != b.get("sources"):
+                continue
+            if any(r.get("weather", {}).get("rain") is not None and r["weather"]["rain"] > 0.2
+                   for r in points if pre["t"] <= r["t"] <= post["t"]):
+                continue
+            # Other watering during the observation period makes attribution unsafe.
+            if any(e.get("area") == aid and end < e.get("t", 0) <= post["t"]
+                   for e in events):
+                continue
+            rise = final - initial
+            gain = rise / session["minutes"]
+            if 0.5 <= rise <= 30 and 0.1 <= gain <= 20:
+                gains.append(gain)
+        recent = gains[-20:]
+        if len(recent) >= 3:
+            centre = median(recent)
+            mad = median(abs(x-centre) for x in recent)
+            clean = [x for x in recent if abs(x-centre) <= max(0.2, 3*1.4826*mad)]
+        else:
+            clean = recent
+        for zone in config["zones"]:
+            if zone["area"] != aid:
+                continue
+            learned = len(clean) >= 3
+            result[zone["id"]] = {
+                "gain": round(median(clean), 3) if learned else zone["gain"],
+                "configured": zone["gain"], "learned": learned,
+                "samples": len(clean), "confidence": "Moderate" if len(clean) >= 6 else ("Low" if learned else "Learning"),
+                "scope": "Area (shared probes)" if len(zone_ids) > 1 else "Zone",
+            }
+    return result
+
+
 def estimate(examples, weather, moisture, now, fallback):
     """Weather analogue prediction with robust rate and recency weighting."""
     if not examples:
@@ -340,7 +408,7 @@ def project(start, end, moisture, examples, forecast, current_weather, fallback)
     return points, rates
 
 
-def make_plan(config, now, live, examples, forecast, rain):
+def make_plan(config, now, live, examples, forecast, rain, gains=None):
     """Recommend runtimes based on moisture requirement over the next gap.
 
     Gain (points per minute) is a user-calibrated effective response; the data
@@ -373,9 +441,9 @@ def make_plan(config, now, live, examples, forecast, rain):
             if deficit <= 0:
                 reason = "Above minimum through next watering day"
             else:
-                runtime = min(z["maximum_minutes"], max(z["minimum_minutes"], round(deficit/z["gain"])))
+                runtime = min(z["maximum_minutes"], max(z["minimum_minutes"], round(deficit/(gains or {}).get(z["id"], {}).get("gain", z["gain"]))))
                 reason = "Estimated moisture deficit"
-                if deficit/z["gain"] > z["maximum_minutes"]:
+                if deficit/(gains or {}).get(z["id"], {}).get("gain", z["gain"]) > z["maximum_minutes"]:
                     reason = "Maximum runtime reached"
         predicted_runtime = runtime if deficit is not None else None
         estimate_reason = reason
@@ -401,7 +469,7 @@ def make_plan(config, now, live, examples, forecast, rain):
             eligibility = f"Learning: {a['examples']}/3 accepted intervals"
         else:
             eligibility = "Eligible at next window"
-        zones.append({**z, "minutes": runtime, "reason": reason,
+        zones.append({**z, "gain_learning": (gains or {}).get(z["id"], {"gain":z["gain"],"configured":z["gain"],"learned":False,"samples":0,"confidence":"Learning","scope":"Zone"}), "minutes": runtime, "reason": reason,
                       "estimated_minutes": predicted_runtime, "estimate_reason": estimate_reason,
                       "fixed_runtime": fixed_runtime, "selected_minutes": selected_runtime,
                       "eligible_minutes": eligible, "eligibility": eligibility})

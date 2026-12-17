@@ -13,7 +13,7 @@ from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
 from .model import (DAY, HOUR, MAX_ROWS, average, defaults, import_legacy, make_plan,
-                    next_slots, number, stamp, training_examples, validate_config)
+                    next_slots, number, stamp, training_examples, effective_gains, validate_config)
 
 from .weather import combine, condition, merge_forecasts, conservative_rain, daily_strip
 
@@ -56,6 +56,7 @@ class ReticController:
         self.forecast_key = None
         self.forecast_time = 0
         self.examples = {}
+        self.gains = {}
         self.plan = {}
         self.status = "Initializing"
         self.error = ""
@@ -363,14 +364,14 @@ class ReticController:
             if fetch_weather:
                 await self.fetch_forecast()
             cfg=copy.deepcopy(self.config)
-            rows=list(self.data["samples"]); events=list(self.data["events"])
+            rows=list(self.data["samples"]); events=list(self.data["events"]); runs=list(self.data["runs"])
             def calculate():
-                return {a["id"]:training_examples(rows,a["id"],events,cfg["settle_hours"]) for a in cfg["areas"]}
-            self.examples=await self.hass.async_add_executor_job(calculate)
+                return ({a["id"]:training_examples(rows,a["id"],events,cfg["settle_hours"]) for a in cfg["areas"]}, effective_gains(cfg,rows,runs,events))
+            self.examples,self.gains=await self.hass.async_add_executor_job(calculate)
             now=dt_util.now()
             live=self.live()
             rain=self.forecast_rain(now)
-            self.plan=make_plan(cfg,now,live,self.examples,self.active_forecast(now),rain)
+            self.plan=make_plan(cfg,now,live,self.examples,self.active_forecast(now),rain,self.gains)
             if not self.task or self.task.done():
                 if self.status in ("Initializing","Monitoring","Scheduled") or not cfg["enabled"]:
                     self.status="Monitoring" if not cfg["enabled"] else "Scheduled"
@@ -457,7 +458,7 @@ class ReticController:
         live=self.live()
         # Recalculate the display from current probes between hourly learning updates.
         now=dt_util.now()
-        plan=make_plan(self.config,now,live,self.examples,self.active_forecast(now),self.forecast_rain(now))
+        plan=make_plan(self.config,now,live,self.examples,self.active_forecast(now),self.forecast_rain(now),self.gains)
         cutoff=now.timestamp()-7*DAY
         history=[{"t":r["t"],"areas":{aid:a.get("moisture") for aid,a in r["areas"].items()},"weather":r.get("weather",{})} for r in self.data["samples"] if r["t"]>=cutoff]
         providers = self.valid_providers(now)
@@ -538,7 +539,7 @@ class ReticController:
             self.status="Checking conditions"
             await self.refresh()
             cfg=copy.deepcopy(self.config)
-            self.plan=make_plan(cfg,now,self.live(),self.examples,self.active_forecast(now),self.forecast_rain(now, evening=evening))
+            self.plan=make_plan(cfg,now,self.live(),self.examples,self.active_forecast(now),self.forecast_rain(now, evening=evening),self.gains)
             if not self.config["enabled"] or not self.interlock_ok():
                 self.status="Skipped: disabled or interlock off";return
             if self.plan.get("rain") is None or self.plan["rain"]>=cfg["rain_limit"]:
@@ -562,7 +563,7 @@ class ReticController:
                     if cfg["predictive"]:
                         if len(self.examples.get(z["area"],[]))<3:
                             continue
-                        minutes=min(minutes,max(1,round((threshold-moisture)/z["gain"])))
+                        minutes=min(minutes,max(1,round((threshold-moisture)/self.gains.get(z["id"],{}).get("gain",z["gain"]))))
                     plans.append({**z,"minutes":minutes})
             else:
                 plans=[{**z,"minutes":z["eligible_minutes"]} for z in self.plan.get("zones",[]) if z["eligible_minutes"]>0]
