@@ -34,6 +34,34 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(m.make_plan(self.cfg,self.now,self.live,{},[],0)["zones"][0]["minutes"],25)
         self.live["areas"]["front"]["moisture"]=100
         self.assertEqual(m.make_plan(self.cfg,self.now,self.live,{},[],0)["zones"][0]["minutes"],0)
+    def test_predicted_runtime_visible_when_rain_blocks(self):
+        for rain in (None,4):
+            z=m.make_plan(self.cfg,self.now,self.live,{},[],rain)["zones"][0]
+            self.assertEqual(z["estimated_minutes"],18)
+            self.assertEqual(z["eligible_minutes"],0)
+            self.assertEqual(z["minutes"],0)
+        z=m.make_plan(self.cfg,self.now,self.live,{},[],0)["zones"][0]
+        self.assertEqual(z["estimated_minutes"],18)
+        self.assertEqual(z["eligible_minutes"],0)
+        self.assertIn("Learning",z["eligibility"])
+    def test_runtime_with_learning(self):
+        examples={"front":[{"t":self.now.timestamp()-i*m.DAY,"rate":6,"moisture":60,"temperature":28,"humidity":50,"wind":10} for i in range(8)]}
+        z=m.make_plan(self.cfg,self.now,self.live,examples,[],0)["zones"][0]
+        self.assertEqual(z["estimated_minutes"],18)
+        self.assertEqual(z["eligible_minutes"],18)
+    def test_no_demand_and_no_reading_are_distinct(self):
+        self.live["areas"]["front"]["moisture"]=100
+        self.assertEqual(m.make_plan(self.cfg,self.now,self.live,{},[],None)["zones"][0]["estimated_minutes"],0)
+        self.live["areas"]["front"]["moisture"]=None
+        self.assertIsNone(m.make_plan(self.cfg,self.now,self.live,{},[],None)["zones"][0]["estimated_minutes"])
+    def test_display_aggregate_runtime_limit(self):
+        self.cfg["zones"]=[{**self.cfg["zones"][0],"id":str(i),"valve":"switch.v"+str(i),"maximum_minutes":25} for i in range(5)]
+        self.live["areas"]["front"]["moisture"]=10
+        examples={"front":[{"t":self.now.timestamp()-i*m.DAY,"rate":6,"moisture":60,"temperature":28,"humidity":50,"wind":10} for i in range(8)]}
+        zones=m.make_plan(self.cfg,self.now,self.live,examples,[],0)["zones"]
+        self.assertEqual(sum(z["estimated_minutes"] for z in zones),125)
+        self.assertEqual(sum(z["eligible_minutes"] for z in zones),0)
+        self.assertIn("120 min",zones[0]["eligibility"])
     def test_training(self):
         examples=m.training_examples(self.rows(),"front")
         self.assertEqual(len(examples),2)

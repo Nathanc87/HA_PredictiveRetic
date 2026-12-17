@@ -366,9 +366,34 @@ def make_plan(config, now, live, examples, forecast, rain):
                 reason = "Estimated moisture deficit"
                 if deficit/z["gain"] > z["maximum_minutes"]:
                     reason = "Maximum runtime reached"
+        # Keep the predicted moisture requirement separate from rain/control
+        # restrictions. An unavailable forecast must never masquerade as zero need.
+        estimated_runtime = runtime if deficit is not None else None
+        estimate_reason = reason
         if rain is None:
             runtime, reason = 0, "Rain forecast unavailable"
         elif rain >= config["rain_limit"]:
             runtime, reason = 0, "Rain forecast above limit"
-        zones.append({**z, "minutes": runtime, "reason": reason})
+        eligible = runtime if a["examples"] >= 3 else 0
+        if estimated_runtime is None:
+            eligibility = "Moisture unavailable"
+        elif estimated_runtime == 0:
+            eligibility = "No watering required"
+        elif runtime == 0:
+            eligibility = reason
+        elif a["examples"] < 3:
+            eligibility = f"Learning: {a['examples']}/3 accepted intervals"
+        else:
+            eligibility = "Eligible at next window"
+        zones.append({**z, "minutes": runtime, "reason": reason,
+                      "estimated_minutes": estimated_runtime, "estimate_reason": estimate_reason,
+                      "eligible_minutes": eligible, "eligibility": eligibility})
+    # Mirror the controller's existing combined scheduled runtime limit in the
+    # display only. It independently checks this limit before opening valves.
+    if sum(z["eligible_minutes"] for z in zones) > 120:
+        for z in zones:
+            if z["eligible_minutes"]:
+                z["eligible_minutes"] = 0
+                z["eligibility"] = "Blocked: combined runtime exceeds 120 min"
+
     return {"areas": areas, "zones": zones, "next": first, "following": following, "rain": rain, "forecast_until": max((r["end"] for r in forecast), default=None)}

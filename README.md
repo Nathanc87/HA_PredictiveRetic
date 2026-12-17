@@ -5,7 +5,7 @@ existing valves, moisture probes and weather sources, and monitor a dedicated
 sidebar dashboard. No templates, helpers, Lovelace YAML or external cloud
 service are needed.
 
-**Version 0.2.2 — weather configuration save and selection improvements.** The planning engine has
+**Version 0.2.3 — prominent predicted watering runtimes.** The planning engine has
 unit tests, but the integration has not yet been tested against a running Home
 Assistant installation or real irrigation hardware.
 
@@ -27,7 +27,7 @@ Manual installation: copy `custom_components/predictive_retic` into
 
 ## Dashboard
 
-- **Overview:** seven-day weather outlook with condition icons, temperatures and rainfall, source availability, current averaged moisture, measured seven-day history, no-watering
+- **Overview:** prominent per-zone predicted runtime cards, seven-day weather outlook with condition icons, temperatures and rainfall, source availability, current averaged moisture, measured seven-day history, no-watering
   projection through the following allowed watering day, estimated drying rate,
   weather-match count, confidence label and suggested minutes per valve.
 - **Settings:** assign up to five ordered weather sources, choose average or priority/failover, optional today rain forecast and hourly measured
@@ -93,7 +93,7 @@ rainfall-to-moisture conversion is applied.
 The projected loss before the following allowed watering window sets a target.
 Estimated moisture deficit divided by the configured gain (percentage points per
 minute), bounded by the zone's minimum/maximum minutes, gives a proposed runtime.
-No deficit means zero minutes. All zones assigned to an area use its model; each
+No deficit means zero minutes. The overview shows the estimated moisture-driven runtime separately from the rain/learning-eligible preview, so a blocked watering window does not hide the prediction. A missing moisture reading is shown as unknown rather than zero. All existing control checks remain in the scheduler; the preview is not a command to open valves. All zones assigned to an area use its model; each
 zone controls its own valve with its own gain and limits. Initial gains and
 moisture targets are **not calibrated**. The gain is currently manually
 configured, not self-learned: shared probes cannot identify each valve's
@@ -146,6 +146,7 @@ python -m unittest discover -s tests -v
 python -m compileall -q custom_components
 node --check custom_components/predictive_retic/www/panel.js
 node tests/test_panel_weather.mjs
+node tests/test_panel_runtime.mjs
 ```
 
 Open issues for installation errors, calibration feedback and requested
