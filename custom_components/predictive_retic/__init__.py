@@ -19,7 +19,7 @@ async def async_setup(hass: HomeAssistant, config):
         await hass.http.async_register_static_paths([
             StaticPathConfig("/predictive_retic_assets", str(Path(__file__).parent / "www"), False)
         ])
-        for handler in (ws_get, ws_configure, ws_refresh, ws_import, ws_stop, ws_export):
+        for handler in (ws_get, ws_configure, ws_configure_weather, ws_refresh, ws_import, ws_stop, ws_export):
             websocket_api.async_register_command(hass, handler)
         data["registered"] = True
     return True
@@ -35,7 +35,7 @@ async def async_setup_entry(hass, entry):
         await panel_custom.async_register_panel(
             hass, webcomponent_name="predictive-retic-panel",
             frontend_url_path=DOMAIN, sidebar_title="Predictive Retic",
-            sidebar_icon="mdi:sprinkler-variant", module_url="/predictive_retic_assets/panel.js?v=0.2.1",
+            sidebar_icon="mdi:sprinkler-variant", module_url="/predictive_retic_assets/panel.js?v=0.2.2",
             require_admin=True, config={}
         )
     except Exception:
@@ -79,6 +79,19 @@ async def ws_configure(hass, connection, msg):
     if ctl := _controller(hass,connection,msg):
         try:
             connection.send_result(msg["id"], await ctl.configure(msg["config"]))
+        except (ValueError, TypeError, KeyError, AttributeError) as exc:
+            connection.send_error(msg["id"], "invalid_config", str(exc))
+
+@websocket_api.websocket_command({
+    vol.Required("type"): "predictive_retic/configure_weather",
+    vol.Required("sources"): [str],
+    vol.Required("mode"): vol.In(("average", "priority")),
+})
+@websocket_api.async_response
+async def ws_configure_weather(hass, connection, msg):
+    if ctl := _controller(hass, connection, msg):
+        try:
+            connection.send_result(msg["id"], await ctl.configure_weather(msg["sources"], msg["mode"]))
         except (ValueError, TypeError, KeyError, AttributeError) as exc:
             connection.send_error(msg["id"], "invalid_config", str(exc))
 

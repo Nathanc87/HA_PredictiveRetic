@@ -5,7 +5,7 @@ existing valves, moisture probes and weather sources, and monitor a dedicated
 sidebar dashboard. No templates, helpers, Lovelace YAML or external cloud
 service are needed.
 
-**Version 0.2.1 — multi-source weather and improved history import.** The planning engine has
+**Version 0.2.2 — weather configuration save and selection improvements.** The planning engine has
 unit tests, but the integration has not yet been tested against a running Home
 Assistant installation or real irrigation hardware.
 
@@ -40,7 +40,7 @@ Manual installation: copy `custom_components/predictive_retic` into
 ### Multi-source weather
 
 Existing single-weather configurations migrate automatically. Add weather
-entities under **Settings → Weather sources** and arrange them in priority order.
+entities under **Settings → Weather sources** and arrange them in priority order. Select **Save weather sources** to save weather independently of unfinished valve/area edits. The list uses the Home Assistant backend entity catalogue; use **Enter ID** to manually enter a weather entity if necessary. A local status message confirms the save or displays its error.
 In **Average** mode, each valid provider contributes equally to each available
 temperature, humidity and wind value (with normalized units). In **Priority**
 mode, the first valid value for each measurement is used; missing fields and
@@ -145,6 +145,7 @@ filters reject many abrupt changes but cannot identify all bad data.
 python -m unittest discover -s tests -v
 python -m compileall -q custom_components
 node --check custom_components/predictive_retic/www/panel.js
+node tests/test_panel_weather.mjs
 ```
 
 Open issues for installation errors, calibration feedback and requested

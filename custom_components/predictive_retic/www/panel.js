@@ -17,7 +17,7 @@ const weatherIcon = c => {const [icon,label,color]=weatherInfo(c);return '<ha-ic
 const clone = x => JSON.parse(JSON.stringify(x));
 class PredictiveReticPanel extends HTMLElement {
   constructor() {
-    super(); this.attachShadow({mode:"open"}); this.tab="overview"; this.busy=false; this.notice=""; this.importText=""; this.importFileName=""; this.importFront=""; this.importBack=""; this.importResult=null;
+    super(); this.attachShadow({mode:"open"}); this.tab="overview"; this.busy=false; this.notice=""; this.importText=""; this.importFileName=""; this.importFront=""; this.importBack=""; this.importResult=null; this.weatherNotice=""; this.manualWeather=new Set();
     this.shadowRoot.addEventListener("click", e => this.click(e));
     this.shadowRoot.addEventListener("change", e => this.change(e));
     this.shadowRoot.addEventListener("input", e => this.change(e));
@@ -66,19 +66,49 @@ class PredictiveReticPanel extends HTMLElement {
     if (p&&this.draft) {
       let v=el.multiple?Array.from(el.selectedOptions,o=>o.value):el.type==="checkbox"?el.checked:el.type==="number"?Number(el.value):el.value;
       let parts=p.split("."),key=parts.pop(),o=parts.reduce((a,k)=>a[k],this.draft);o[key]=v;
+      if(p==="weather_mode"||p.startsWith("weather_sources.")){
+        const label=this.shadowRoot.querySelector("#weather-save-state");
+        if(label)label.textContent="Unsaved changes";
+      }
     }
     if(el.dataset?.day!==undefined&&this.draft) {
       let day=Number(el.dataset.day);this.draft.days=this.draft.days.filter(d=>d!==day);
       if(el.checked)this.draft.days.push(day);
     }
   }
+  collectSettings() {
+    if(this.tab!=="settings"||!this.draft)return;
+    for(const el of this.shadowRoot.querySelectorAll("[data-path], [data-day]")){
+      this.change({target:el,type:"change"});
+    }
+    // Blank rows are placeholders, not actual providers.
+    this.draft.weather_sources=this.draft.weather_sources.map(v=>String(v||"").trim());
+  }
+  async saveWeather() {
+    this.collectSettings();
+    const sources=this.draft.weather_sources.filter(Boolean),mode=this.draft.weather_mode;
+    if(sources.some(s=>!/^weather\.[a-z0-9_]+$/.test(s))){this.weatherNotice="Use a valid weather entity ID (weather.example).";this.render();return;}
+    if(new Set(sources).size!==sources.length){this.weatherNotice="Each weather entity can only be selected once.";this.render();return;}
+    this.busy=true;this.weatherNotice="Saving weather sources and loading their forecasts…";this.render();
+    try{
+      const result=await this.call("configure_weather",{sources,mode});
+      this.data=result;
+      // Preserve unrelated form edits when saving only weather.
+      this.draft.weather_sources=clone(result.config.weather_sources);
+      this.draft.weather_mode=result.config.weather_mode;
+      this.draft.weather=result.config.weather;
+      this.manualWeather.clear();
+      this.weatherNotice="Saved "+sources.length+" weather source"+(sources.length===1?"":"s")+".";
+    }catch(e){this.weatherNotice="Weather settings could not be saved: "+(e.message||e.error?.message||String(e));}
+    finally{this.busy=false;this.render();}
+  }
   async click(e) {
     const b=e.target.closest("button");if(!b||this.busy)return;
     const action=b.dataset.action, i=Number(b.dataset.index);
     if(!action)return;
     this.notice="";
-    if(action==="tab") { this.tab=b.dataset.tab; if(this.tab==="settings")this.draft=clone(this.data.config);this.render();return; }
-    if(action==="refresh") {await this.load("refresh");return;}
+    if(action==="tab") { this.tab=b.dataset.tab; if(this.tab==="settings"){this.draft=clone(this.data.config);this.weatherNotice="";this.settingsNotice="";this.manualWeather.clear();}this.render();return; }
+    if(action==="refresh") {this.collectSettings();await this.load("refresh");return;}
     if(action==="retry"){await this.load();return;}
     if(action==="preset") {
       const c=this.draft;
@@ -91,17 +121,24 @@ class PredictiveReticPanel extends HTMLElement {
       c.zones=[["backyard","Backyard","2","backyard"],["front_top","Front top","3","front"],["front_bottom","Front bottom","4","front"]].map(([id,name,n,area])=>({id,name,valve:"",area,minimum_minutes:10,maximum_minutes:25,gain:1}));
       c.master="";this.notice="Three-zone layout loaded. Assign the local entities and verify the moisture targets and master relay before saving.";this.render();return;
     }
-    if(action==="add-weather"){if(this.draft.weather_sources.length<5)this.draft.weather_sources.push("");this.render();return;}
-    if(action==="remove-weather"){this.draft.weather_sources.splice(i,1);this.render();return;}
-    if(action==="weather-up"||action==="weather-down"){const j=i+(action==="weather-up"?-1:1),a=this.draft.weather_sources;if(j>=0&&j<a.length)[a[i],a[j]]=[a[j],a[i]];this.render();return;}
+    if(action==="save-weather"){await this.saveWeather();return;}
+    if(action==="manual-weather"){this.collectSettings();if(this.manualWeather.has(i))this.manualWeather.delete(i);else this.manualWeather.add(i);this.render();return;}
+    if(action==="add-weather"){this.collectSettings();if(this.draft.weather_sources.length<5)this.draft.weather_sources.push("");this.render();return;}
+    if(action==="remove-weather"){this.collectSettings();this.draft.weather_sources.splice(i,1);this.manualWeather.clear();this.render();return;}
+    if(action==="weather-up"||action==="weather-down"){this.collectSettings();this.manualWeather.clear();const j=i+(action==="weather-up"?-1:1),a=this.draft.weather_sources;if(j>=0&&j<a.length)[a[i],a[j]]=[a[j],a[i]];this.render();return;}
     if(action==="add-area"){this.draft.areas.push({id:id(),name:"New area",sensors:[],minimum:60,fallback_rate:5});this.render();return;}
     if(action==="add-zone"){this.draft.zones.push({id:id(),name:"New zone",valve:"",area:this.draft.areas[0]?.id||"",minimum_minutes:10,maximum_minutes:25,gain:1});this.render();return;}
     if(action==="remove-area"){const a=this.draft.areas[i];if(this.draft.zones.some(z=>z.area===a.id)){this.notice="Remove or reassign its valves before removing the moisture area.";this.render();return;}this.draft.areas.splice(i,1);this.render();return;}
     if(action==="remove-zone"){this.draft.zones.splice(i,1);this.render();return;}
     if(action==="move-up"||action==="move-down"){const j=i+(action==="move-up"?-1:1);if(j>=0&&j<this.draft.zones.length)[this.draft.zones[i],this.draft.zones[j]]=[this.draft.zones[j],this.draft.zones[i]];this.render();return;}
     if(action==="save") {
+      this.collectSettings();
       if (this.draft.enabled&&!this.data.config.enabled&&!confirm("Enable scheduled valve control? Confirm your existing irrigation automation has been disabled, the master relay is correctly configured (if needed), and hardware auto-off is in place.")) return;
-      await this.perform(async()=>{this.data=await this.call("configure",{config:this.draft});this.draft=clone(this.data.config);this.notice="Settings saved.";});return;
+      this.busy=true;this.notice="Saving settings…";this.settingsNotice=this.notice;this.render();
+      try{this.data=await this.call("configure",{config:this.draft});this.draft=clone(this.data.config);this.settingsNotice=this.notice="Settings saved.";this.weatherNotice="";}
+      catch(e){this.settingsNotice=this.notice="Settings not saved: "+(e.message||e.error?.message||String(e));}
+      finally{this.busy=false;this.render();}
+      return;
     }
     if(action==="stop"){await this.perform(async()=>{this.data=await this.call("stop");this.notice=this.data.active?"Shutdown not confirmed. Check the valves locally now.":"Integration-owned valves stopped.";});return;}
     if(action==="clear-import"){this.importText="";this.importFileName="";this.importResult=null;this.render();return;}
@@ -186,17 +223,32 @@ class PredictiveReticPanel extends HTMLElement {
     }).join("");
     return `<section class="section"><div class="row"><h2>7-day weather forecast</h2><span class="badge">${d.config.weather_mode==="priority"?"Priority / failover":"Average"} · ${providers.filter(s=>s.available).length}/${providers.length} online</span></div><div class="forecast-grid">${cards}</div><div class="source-list">${providers.map(p=>'<span class="source-item"><span class="dot" style="background:'+(p.available?"#16a085":"#c75d62")+'"></span>'+esc(this._hass?.states?.[p.entity]?.attributes?.friendly_name||p.entity)+' · '+(p.available?(p.hourly||p.daily?[p.hourly?"hourly":"",p.daily?"daily":""].filter(Boolean).join(" + "):"no forecast"):"unavailable")+'</span>').join("")}</div><p class="small" style="margin-top:9px">Rain shows the highest complete daily estimate across providers. Hourly-only temperature ranges may cover only part of a day.</p></section>`;
   }
+  weatherOptions(selected) {
+    const entities=new Map();
+    for(const [id,s] of Object.entries(this._hass?.states||{})){
+      if(id.startsWith("weather."))entities.set(id,{entity:id,name:s?.attributes?.friendly_name||id,state:s?.state});
+    }
+    for(const s of this.data.weather_entities||[])entities.set(s.entity,s);
+    if(selected&&!entities.has(selected))entities.set(selected,{entity:selected,name:selected,state:"not found"});
+    return '<option value="">Select weather entity</option>'+[...entities.values()].sort((a,b)=>a.name.localeCompare(b.name)).map(s=>'<option value="'+esc(s.entity)+'" '+(s.entity===selected?"selected":"")+'>'+esc(s.name+" · "+s.entity+(s.state==="unavailable"?" (unavailable)":""))+'</option>').join("");
+  }
   weatherSettings() {
-    const c=this.draft, sources=c.weather_sources;
-    return `<section class="section"><div class="row"><h2>Weather sources</h2><button data-action="add-weather" ${sources.length>=5?"disabled":""}>+ Add weather source</button></div><p class="small help">Average combines available values. Priority uses the first source with a valid value and falls back to the next. The rain skip always uses the highest complete forecast, regardless of mode.</p><label>Weather combination<select data-path="weather_mode"><option value="average" ${c.weather_mode==="average"?"selected":""}>Average available sources</option><option value="priority" ${c.weather_mode==="priority"?"selected":""}>Priority / automatic failover</option></select></label>${sources.map((e,i)=>`<div class="provider-row">${this.select((i===0?"Primary source":"Backup source "+i),"weather_sources."+i,["weather"],false)}<div class="toolbar"><button title="Move up" data-action="weather-up" data-index="${i}" ${i===0?"disabled":""}>↑</button><button title="Move down" data-action="weather-down" data-index="${i}" ${i===sources.length-1?"disabled":""}>↓</button><button class="danger" data-action="remove-weather" data-index="${i}">Remove</button></div></div>`).join("")}${!sources.length?'<p class="small help">No weather sources assigned.</p>':""}</section>`;
+    const c=this.draft, sources=c.weather_sources, actual=this.data.config.weather_sources||[];
+    const dirty=JSON.stringify(sources.filter(Boolean))!==JSON.stringify(actual)||c.weather_mode!==this.data.config.weather_mode;
+    return `<section class="section"><div class="row"><h2>Weather sources</h2><button data-action="add-weather" ${sources.length>=5||this.busy?"disabled":""}>+ Add weather source</button></div>
+    <p class="small help">Average combines available values. Priority uses the first valid value and falls back to the next. Rain always uses the highest complete forecast. Save weather here without changing any other settings.</p>
+    <label>Weather combination<select data-path="weather_mode"><option value="average" ${c.weather_mode==="average"?"selected":""}>Average available sources</option><option value="priority" ${c.weather_mode==="priority"?"selected":""}>Priority / automatic failover</option></select></label>
+    ${sources.map((e,i)=>`<div class="provider-row"><label>${i===0?"Primary source":"Backup source "+i}${this.manualWeather.has(i)?'<input type="text" data-path="weather_sources.'+i+'" value="'+esc(e)+'" placeholder="weather.example" autocapitalize="none" spellcheck="false">':'<select data-path="weather_sources.'+i+'">'+this.weatherOptions(e)+'</select>'}</label><div class="toolbar"><button data-action="manual-weather" data-index="${i}">${this.manualWeather.has(i)?"Use list":"Enter ID"}</button><button title="Move up" data-action="weather-up" data-index="${i}" ${i===0?"disabled":""}>↑</button><button title="Move down" data-action="weather-down" data-index="${i}" ${i===sources.length-1?"disabled":""}>↓</button><button class="danger" data-action="remove-weather" data-index="${i}">Remove</button></div></div>`).join("")}
+    <div class="toolbar" style="margin-top:14px"><button class="primary" data-action="save-weather" ${this.busy?"disabled":""}>${this.busy?"Working…":"Save weather sources"}</button><span class="small" id="weather-save-state">${dirty?"Unsaved changes":actual.length+" saved source"+(actual.length===1?"":"s")}</span></div>
+    ${this.weatherNotice?'<div class="notice import-status">'+esc(this.weatherNotice)+'</div>':""}</section>`;
   }
   settings() {
     const c=this.draft||=clone(this.data.config);
-    c.weather_sources??=c.weather?[c.weather]:[];c.weather_mode??="average";
+    c.weather_sources??=c.weather?[c.weather]:[];c.weather_mode??="average";if(!c.weather_sources.length)c.weather_sources.push("");
     return `<section class="section"><div class="row"><h2>Controller settings</h2><button data-action="preset">Load three-zone layout</button></div><p class="small help">Assign Home Assistant entities and select allowed watering days. The preset creates a backyard and two front zones, with separate front and rear moisture areas.</p><div class="fields">${this.field("Controller name","name")}${this.select("Today's forecast rainfall (optional)","rain_forecast",["sensor"])}${this.select("Measured rainfall in last hour (optional)","rain_actual",["sensor"])}${this.select("Control permission (optional)","interlock",["binary_sensor","switch","input_boolean"])}${this.select("Master / pump relay (optional)","master",["switch"])}${this.field("Start time","time","time")}${this.field("Rain skip limit (mm)","rain_limit","number",'min=".1" max="100" step=".1"')}${this.field("Maximum probe report age (hours)","stale_hours","number",'min="1" max="168"')}${this.field("Settling time after irrigation (hours)","settle_hours","number",'min="0" max="48"')}</div><div class="days">${["Mon","Tue","Wed","Thu","Fri","Sat","Sun"].map((name,i)=>'<label class="check"><input type="checkbox" data-day="'+i+'" '+(c.days.includes(i)?"checked":"")+'>'+name+'</label>').join("")}</div><label class="check"><input type="checkbox" data-path="enabled" ${c.enabled?"checked":""}>Enable automatic scheduled watering</label><p class="small help">Monitoring is the default. If enabling control, first disable conflicting automations and verify relay mapping and a hardware timeout.</p></section>
     ${this.weatherSettings()}
     <section class="section"><div class="row"><h2>Moisture areas</h2><button data-action="add-area">+ Add area</button></div><p class="small help">Multiple valid probes are averaged. A missing or stale probe is excluded; learning rejects changes in sensor combinations.</p>${c.areas.map((a,i)=>`<div class="settings-card"><div class="row"><h3>${esc(a.name)}</h3><button class="danger" data-action="remove-area" data-index="${i}">Remove</button></div><div class="fields">${this.field("Name","areas."+i+".name")}${this.select("Moisture sensors (Ctrl / Cmd to select multiple)","areas."+i+".sensors",["sensor"],false,true)}${this.field("Minimum moisture (%)","areas."+i+".minimum","number",'min="0" max="100" step=".5"')}${this.field("Fallback drying (pp/day)","areas."+i+".fallback_rate","number",'min="0" max="50" step=".1"')}</div></div>`).join("")}</section>
-    <section class="section"><div class="row"><h2>Valves in run order</h2><button data-action="add-zone">+ Add valve</button></div><p class="small help">Zones sharing sensors can use different calibrated gain and runtime limits. They are run one at a time. Suggested gain is provisional.</p>${c.zones.map((z,i)=>`<div class="settings-card"><div class="row"><h3>${i+1}. ${esc(z.name)}</h3><div class="toolbar"><button data-action="move-up" data-index="${i}" ${i===0?"disabled":""}>↑</button><button data-action="move-down" data-index="${i}" ${i===c.zones.length-1?"disabled":""}>↓</button><button class="danger" data-action="remove-zone" data-index="${i}">Remove</button></div></div><div class="fields">${this.field("Name","zones."+i+".name")}${this.select("Valve relay","zones."+i+".valve",["switch"],false)}<label>Moisture area<select data-path="zones.${i}.area"><option value="">Select area</option>${c.areas.map(a=>'<option value="'+esc(a.id)+'" '+(a.id===z.area?"selected":"")+'>'+esc(a.name)+'</option>').join("")}</select></label>${this.field("Minimum runtime (min)","zones."+i+".minimum_minutes","number",'min="1" max="30"')}${this.field("Maximum runtime (min)","zones."+i+".maximum_minutes","number",'min="1" max="30"')}${this.field("Effective watering gain (pp/min)","zones."+i+".gain","number",'min=".1" max="20" step=".1"')}</div></div>`).join("")}</section><button class="primary" data-action="save">Save settings</button>`;
+    <section class="section"><div class="row"><h2>Valves in run order</h2><button data-action="add-zone">+ Add valve</button></div><p class="small help">Zones sharing sensors can use different calibrated gain and runtime limits. They are run one at a time. Suggested gain is provisional.</p>${c.zones.map((z,i)=>`<div class="settings-card"><div class="row"><h3>${i+1}. ${esc(z.name)}</h3><div class="toolbar"><button data-action="move-up" data-index="${i}" ${i===0?"disabled":""}>↑</button><button data-action="move-down" data-index="${i}" ${i===c.zones.length-1?"disabled":""}>↓</button><button class="danger" data-action="remove-zone" data-index="${i}">Remove</button></div></div><div class="fields">${this.field("Name","zones."+i+".name")}${this.select("Valve relay","zones."+i+".valve",["switch"],false)}<label>Moisture area<select data-path="zones.${i}.area"><option value="">Select area</option>${c.areas.map(a=>'<option value="'+esc(a.id)+'" '+(a.id===z.area?"selected":"")+'>'+esc(a.name)+'</option>').join("")}</select></label>${this.field("Minimum runtime (min)","zones."+i+".minimum_minutes","number",'min="1" max="30"')}${this.field("Maximum runtime (min)","zones."+i+".maximum_minutes","number",'min="1" max="30"')}${this.field("Effective watering gain (pp/min)","zones."+i+".gain","number",'min=".1" max="20" step=".1"')}</div></div>`).join("")}</section><button class="primary" data-action="save" ${this.busy?"disabled":""}>${this.busy?"Working…":"Save settings"}</button>${this.settingsNotice?'<div class="notice import-status">'+esc(this.settingsNotice)+'</div>':""}`;
   }
   learning() {
     const d=this.data,c=d.config,areas=c.areas;

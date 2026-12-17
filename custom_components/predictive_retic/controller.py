@@ -296,6 +296,12 @@ class ReticController:
         finally:
             self.configuring=False
 
+    async def configure_weather(self, sources, mode):
+        value = copy.deepcopy(self.config)
+        value["weather_sources"] = sources
+        value["weather_mode"] = mode
+        return await self.configure(value)
+
     async def _configure(self, value):
         if self.task and not self.task.done():
             raise ValueError("Stop the current watering run before changing settings")
@@ -367,7 +373,9 @@ class ReticController:
         weather_sources = [{**s, "hourly": len(provider_index.get(s["entity"], {}).get("hourly", [])),
                             "daily": len(provider_index.get(s["entity"], {}).get("daily", []))}
                            for s in live["weather"]["sources"]]
-        return {"weather_days":daily_strip(providers,self.config["weather_mode"],now),"weather_sources":weather_sources,"config":self.config,"live":live,"plan":plan,"status":self.status,"error":self.error,"sample_count":len(self.data["samples"]),"imported":self.data["legacy_imports"],"history":history,"runs":self.data["runs"][-30:][::-1],"forecast_time":self.forecast_time,"active":bool(self.data["active"]),"last_slot":self.data["last_slot"]}
+        weather_entities = [{"entity": state.entity_id, "name": state.attributes.get("friendly_name") or state.entity_id, "state": state.state}
+                            for state in self.hass.states.async_all("weather")]
+        return {"weather_entities":weather_entities,"weather_days":daily_strip(providers,self.config["weather_mode"],now),"weather_sources":weather_sources,"config":self.config,"live":live,"plan":plan,"status":self.status,"error":self.error,"sample_count":len(self.data["samples"]),"imported":self.data["legacy_imports"],"history":history,"runs":self.data["runs"][-30:][::-1],"forecast_time":self.forecast_time,"active":bool(self.data["active"]),"last_slot":self.data["last_slot"]}
 
     async def switch(self,entity,on):
         await asyncio.wait_for(self.hass.services.async_call("switch","turn_on" if on else "turn_off",{"entity_id":entity},blocking=True),timeout=15)
