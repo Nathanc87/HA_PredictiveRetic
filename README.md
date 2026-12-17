@@ -5,7 +5,7 @@ existing valves, moisture probes and weather sources, and monitor a dedicated
 sidebar dashboard. No templates, helpers, Lovelace YAML or external cloud
 service are needed.
 
-**Version 0.2.0 — multi-source weather and seven-day forecast.** The planning engine has
+**Version 0.2.1 — multi-source weather and improved history import.** The planning engine has
 unit tests, but the integration has not yet been tested against a running Home
 Assistant installation or real irrigation hardware.
 
@@ -99,9 +99,11 @@ moisture targets are **not calibrated**. The gain is currently manually
 configured, not self-learned: shared probes cannot identify each valve's
 individual response. The drying model does adapt as new observations arrive.
 
-The old CSV import expects its original header, including timestamp, temperature,
+Open **Learning data**, select the front/backyard moisture areas, choose the CSV file or paste its full contents, then select **Import and retrain**. The import shows progress and reports added, duplicate, invalid and out-of-retention rows. No weather-provider refresh is required to retrain after import. If a browser or app cannot open the file picker, use the paste box.
+
+The old CSV import accepts its original header, including timestamp, temperature,
 humidity, wind_speed, front_moisture, backyard_moisture, front_watering and
-backyard_watering. Old drying-rate columns are ignored. Legacy zero moisture and
+backyard_watering, or headerless rows in the original ten-column order. Missing weather columns are permitted. Local timestamps without a timezone are interpreted in Home Assistant’s configured timezone. Unknown watering flags do not qualify as confirmed off. Old drying-rate columns are ignored. Legacy zero moisture and
 all-zero weather are treated as ambiguous missing data. Duplicate UTC hour
 buckets are skipped. Keep your original CSV as a backup.
 

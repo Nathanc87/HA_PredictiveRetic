@@ -140,27 +140,81 @@ def next_slots(now, days, clock, count=2, inclusive=False):
     return slots
 
 
-def import_legacy(text, front_id, back_id):
-    """Import old hourly CSV; its drying-rate column is intentionally unused."""
-    reader = csv.DictReader(io.StringIO(text.lstrip("\ufeff")), skipinitialspace=True)
-    required = {"timestamp", "temperature", "humidity", "wind_speed", "front_moisture", "backyard_moisture", "front_watering", "backyard_watering"}
-    if not required.issubset(reader.fieldnames or []):
-        raise ValueError("CSV must have the original retic_learning.csv header")
-    rows = []
-    rejected = 0
-    for row in reader:
-        t = stamp(row.get("timestamp"))
+LEGACY_COLUMNS = ("timestamp", "temperature", "humidity", "wind_speed", "front_moisture",
+                  "front_drying_rate", "front_watering", "backyard_moisture",
+                  "backyard_drying_rate", "backyard_watering")
+
+
+def import_legacy(text, front_id, back_id, local_tz=None):
+    """Read the original hourly CSV, including copied logs without a header."""
+    text = text.strip().lstrip("\ufeff")
+    if not text:
+        raise ValueError("The CSV is empty")
+    lines = [line for line in text.splitlines() if line.strip()]
+    first = lines[0]
+    delimiter = max((",", ";", "\t"), key=lambda d: first.count(d))
+    reader = csv.reader(io.StringIO(text), delimiter=delimiter, skipinitialspace=True)
+
+    def normalized(fields):
+        return [str(v).strip().lstrip("\ufeff").lower() for v in fields]
+
+    def parse_time(value):
+        value = str(value or "").strip()
+        t = stamp(value)
+        if t is None and local_tz:
+            try:
+                dt = datetime.fromisoformat(value)
+                if dt.tzinfo is None:
+                    t = dt.replace(tzinfo=local_tz).timestamp()
+            except (ValueError, OverflowError):
+                pass
+        return t
+
+    def watering(value):
+        value = str(value or "").strip().lower()
+        if value in ("true", "on", "1", "yes"):
+            return True
+        if value in ("false", "off", "0", "no"):
+            return False
+        # Unknown is not proof that irrigation was off.
+        return None
+
+    rows, rejected = [], 0
+    required = {"timestamp", "front_moisture", "backyard_moisture", "front_watering", "backyard_watering"}
+    columns = None
+    for fields in reader:
+        if not fields or not any(v.strip() for v in fields):
+            continue
+        header = normalized(fields)
+        if required.issubset(header):
+            columns = header
+            continue
+        if columns is None:
+            if len(fields) == len(LEGACY_COLUMNS) and parse_time(fields[0]) is not None:
+                columns = LEGACY_COLUMNS
+            else:
+                missing = sorted(required-set(header))
+                raise ValueError("CSV header not recognised. Missing: " + ", ".join(missing) +
+                                 ". Paste the original hourly log or its ten-column data rows.")
+        if len(fields) != len(columns):
+            rejected += 1
+            continue
+        row = dict(zip(columns, fields))
+        t = parse_time(row.get("timestamp"))
         if t is None:
             rejected += 1
             continue
-        w = {"temperature": number(row.get("temperature"), -50, 70), "humidity": number(row.get("humidity"), 0, 100), "wind": number(row.get("wind_speed"), 0, 200), "rain": None}
+        w = {"temperature": number(row.get("temperature"), -50, 70),
+             "humidity": number(row.get("humidity"), 0, 100),
+             "wind": number(row.get("wind_speed"), 0, 200), "rain": None}
         if w["temperature"] == w["humidity"] == w["wind"] == 0:
             w = dict.fromkeys(w)
         areas = {}
         for zone, key in ((front_id, "front"), (back_id, "backyard")):
             m = number(row.get(key + "_moisture"), 0, 100)
             # The old YAML used float(0) for missing data; these zeros are ambiguous.
-            areas[zone] = {"moisture": m if m != 0 else None, "sources": ["legacy"], "probes": {}, "watering": str(row.get(key + "_watering", "")).strip().lower() == "true"}
+            areas[zone] = {"moisture": m if m != 0 else None, "sources": ["legacy"],
+                           "probes": {}, "watering": watering(row.get(key + "_watering"))}
         rows.append({"t": t, "weather": w, "areas": areas, "source": "legacy"})
     return rows, rejected
 

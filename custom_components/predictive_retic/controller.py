@@ -257,7 +257,7 @@ class ReticController:
         return conservative_rain(self.valid_providers(now), midnight.timestamp(),
                                  (midnight+timedelta(days=1)).timestamp(), slot.timestamp(), sensor)
 
-    async def refresh(self,sample=False):
+    async def refresh(self,sample=False,fetch_weather=True):
         async with self.update_lock:
             if self.closed:
                 return
@@ -270,7 +270,8 @@ class ReticController:
                     self.data["samples"].sort(key=lambda r:r["t"])
                     self.data["samples"]=self.data["samples"][-MAX_ROWS:]
                     await self.save()
-            await self.fetch_forecast()
+            if fetch_weather:
+                await self.fetch_forecast()
             cfg=copy.deepcopy(self.config)
             rows=list(self.data["samples"]); events=list(self.data["events"])
             def calculate():
@@ -318,23 +319,41 @@ class ReticController:
     async def import_csv(self, content, front, back):
         if front==back or not {front,back}.issubset({a["id"] for a in self.config["areas"]}):
             raise ValueError("Choose distinct front and backyard areas")
-        rows,rejected=await self.hass.async_add_executor_job(import_legacy,content,front,back)
+        rows,rejected=await self.hass.async_add_executor_job(import_legacy,content,front,back,dt_util.now().tzinfo)
         now=dt_util.utcnow().timestamp()
+        parsed=len(rows)
         rows=[r for r in rows if now-3*366*DAY <= r["t"] <= now+HOUR]
+        outside=parsed-len(rows)
         if not rows:
-            raise ValueError("No valid, recent timestamped CSV rows found")
+            raise ValueError(f"No usable dated CSV rows: {rejected} invalid, {outside} outside the three-year retention window")
         async with self.lock:
+            # Validate again after parsing in the executor in case settings changed.
+            if not {front,back}.issubset({a["id"] for a in self.config["areas"]}):
+                raise ValueError("Moisture areas changed during import; select them again")
             existing={int(r["t"]//HOUR):r for r in self.data["samples"]}
-            added=0
+            added_keys=set()
+            duplicates=0
             for row in rows:
                 k=int(row["t"]//HOUR)
-                if k not in existing:
-                    existing[k]=row;added+=1
-            self.data["samples"]=sorted(existing.values(),key=lambda r:r["t"])[-MAX_ROWS:]
+                if k in existing:
+                    # Do not replace hours that were already recorded, or
+                    # accidentally overwrite their individually observed probes.
+                    duplicates+=1
+                else:
+                    existing[k]=row
+                    added_keys.add(k)
+            retained=sorted(existing.values(),key=lambda r:r["t"])[-MAX_ROWS:]
+            retained_keys={int(r["t"]//HOUR) for r in retained}
+            added=len(added_keys & retained_keys)
+            outside+=len(added_keys-retained_keys)
+            self.data["samples"]=retained
             self.data["legacy_imports"]+=added
             await self.save()
-        await self.refresh()
-        return {"added":added,"rejected":rejected,"snapshot":self.snapshot()}
+        # Rebuild learning without waiting for remote weather services.
+        await self.refresh(fetch_weather=False)
+        return {"added":added,"rejected":rejected,"duplicates":duplicates,"outside":outside,
+                "first":min(r["t"] for r in rows),"last":max(r["t"] for r in rows),
+                "snapshot":self.snapshot()}
 
     def snapshot(self):
         live=self.live()

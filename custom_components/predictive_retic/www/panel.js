@@ -17,7 +17,7 @@ const weatherIcon = c => {const [icon,label,color]=weatherInfo(c);return '<ha-ic
 const clone = x => JSON.parse(JSON.stringify(x));
 class PredictiveReticPanel extends HTMLElement {
   constructor() {
-    super(); this.attachShadow({mode:"open"}); this.tab="overview"; this.busy=false; this.notice="";
+    super(); this.attachShadow({mode:"open"}); this.tab="overview"; this.busy=false; this.notice=""; this.importText=""; this.importFileName=""; this.importFront=""; this.importBack=""; this.importResult=null;
     this.shadowRoot.addEventListener("click", e => this.click(e));
     this.shadowRoot.addEventListener("change", e => this.change(e));
     this.shadowRoot.addEventListener("input", e => this.change(e));
@@ -59,6 +59,10 @@ class PredictiveReticPanel extends HTMLElement {
   value(path) { return path.split(".").reduce((o,k)=>o?.[k],this.draft); }
   change(e) {
     const el=e.target,p=el.dataset?.path;
+    if(el.id==="import-text"){this.importText=el.value;this.importFileName="";return;}
+    if(el.id==="front"){this.importFront=el.value;return;}
+    if(el.id==="back"){this.importBack=el.value;return;}
+    if(el.id==="csv" && e.type==="change" && el.files?.[0]){this.readImportFile(el.files[0]);return;}
     if (p&&this.draft) {
       let v=el.multiple?Array.from(el.selectedOptions,o=>o.value):el.type==="checkbox"?el.checked:el.type==="number"?Number(el.value):el.value;
       let parts=p.split("."),key=parts.pop(),o=parts.reduce((a,k)=>a[k],this.draft);o[key]=v;
@@ -100,12 +104,39 @@ class PredictiveReticPanel extends HTMLElement {
       await this.perform(async()=>{this.data=await this.call("configure",{config:this.draft});this.draft=clone(this.data.config);this.notice="Settings saved.";});return;
     }
     if(action==="stop"){await this.perform(async()=>{this.data=await this.call("stop");this.notice=this.data.active?"Shutdown not confirmed. Check the valves locally now.":"Integration-owned valves stopped.";});return;}
+    if(action==="clear-import"){this.importText="";this.importFileName="";this.importResult=null;this.render();return;}
     if(action==="import"){
-      const file=this.shadowRoot.querySelector("#csv")?.files?.[0],front=this.shadowRoot.querySelector("#front")?.value,back=this.shadowRoot.querySelector("#back")?.value;
-      if(!file||file.size>4000000){this.notice="Choose a CSV file up to 4 MB.";this.render();return;}
-      await this.perform(async()=>{const r=await this.call("import",{csv:await file.text(),front,back});this.data=r.snapshot;this.notice=r.added+" hourly rows added; "+r.rejected+" invalid timestamp rows rejected. Duplicate hours skipped.";});return;
+      const front=this.shadowRoot.querySelector("#front")?.value,back=this.shadowRoot.querySelector("#back")?.value;
+      this.importFront=front;this.importBack=back;
+      // Paste or choose a file. Capture textarea contents directly as well
+      // as via input events (some mobile WebViews swallow clipboard events).
+      this.importText=this.shadowRoot.querySelector("#import-text")?.value??this.importText;
+      if(!front||!back||front===back){this.notice="Select two different moisture areas.";this.render();return;}
+      if(!this.importText.trim()){this.notice="Select a CSV file or paste your history into the text box.";this.render();return;}
+      if(new Blob([this.importText]).size>4000000){this.notice="CSV exceeds 4 MB. Split the log into smaller files.";this.render();return;}
+      this.busy=true;this.importResult=null;this.notice="Importing history and rebuilding the learning model…";this.render();
+      try {
+        const r=await this.call("import",{csv:this.importText,front,back});
+        this.data=r.snapshot;this.importResult=r;
+        this.notice=r.added+" hourly rows added · "+(r.duplicates||0)+" duplicates · "+r.rejected+" invalid rows · "+(r.outside||0)+" outside retention.";
+      } catch(e){this.notice="Import failed: "+(e.message||e.error?.message||String(e));}
+      finally{this.busy=false;this.render();}
+      return;
     }
     if(action==="export"){const days=Number(this.shadowRoot.querySelector("#export-days").value);await this.perform(async()=>{const result=await this.call("export",{days});const url=URL.createObjectURL(new Blob([JSON.stringify(result,null,2)],{type:"application/json"}));let a=document.createElement("a");a.href=url;a.download="predictive_retic_"+days+"d.json";a.click();setTimeout(()=>URL.revokeObjectURL(url),2000);this.notice="Export ready.";});}
+  }
+  async readImportFile(file) {
+    if(this.busy)return;
+    if(file.size>4000000){this.notice="CSV exceeds 4 MB. Split the log into smaller files.";this.render();return;}
+    this.busy=true;this.notice="Reading "+file.name+"…";this.render();
+    try{
+      const content=typeof file.text==="function"?await file.text():await new Promise((resolve,reject)=>{
+        const reader=new FileReader();reader.onload=()=>resolve(String(reader.result));reader.onerror=()=>reject(reader.error||new Error("Unable to read file"));reader.readAsText(file);
+      });
+      this.importText=content;this.importFileName=file.name;this.importResult=null;
+      this.notice="Loaded "+file.name+". Select the moisture areas, then import.";
+    }catch(e){this.notice="Unable to read the file: "+(e.message||String(e))+". You can paste the CSV instead.";}
+    finally{this.busy=false;this.render();}
   }
   async perform(fn) {
     this.busy=true;
@@ -127,8 +158,9 @@ class PredictiveReticPanel extends HTMLElement {
     .notice{border:1px solid var(--divider-color,#dce4e5);border-left:4px solid #d79b35;background:var(--card-background-color,#fff);padding:13px 16px;margin:0 0 16px;border-radius:7px;line-height:1.5}.legend{display:flex;gap:16px;flex-wrap:wrap;font-size:12px;margin:7px 0 12px}.line{display:inline-block;width:18px;height:0;border-top:2px dashed currentColor;vertical-align:middle;margin-right:5px}
     canvas{display:block;width:100%;height:305px}.pair{display:grid;grid-template-columns:1fr 1fr;gap:12px;padding-top:13px;margin-top:12px;border-top:1px solid var(--divider-color,#dce4e5)}.pair strong{display:block;font-size:21px;margin:4px 0}.spaced{margin-bottom:17px}.probe{font-size:12px;overflow-wrap:anywhere;margin-top:6px}
     table{border-collapse:collapse;width:100%;min-width:490px}th,td{text-align:left;padding:12px 9px;border-bottom:1px solid var(--divider-color,#dce4e5)}td:last-child,th:last-child{text-align:right}th{font-size:12px;color:var(--secondary-text-color,#687a80);font-weight:500}.tablewrap{overflow:auto}tr:last-child td{border:0}.runtime{font-size:20px;font-weight:600}
-    .fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(225px,1fr));gap:15px}.fields label,label{display:flex;flex-direction:column;gap:7px;color:var(--secondary-text-color,#62767c);font-size:13px}input,select{width:100%;min-width:0;border:1px solid var(--divider-color,#ccdada);background:var(--secondary-background-color,#f6f8f8);color:var(--primary-text-color,#142b32);border-radius:7px;min-height:39px;padding:9px;font:inherit}select[multiple]{height:120px}input[type=checkbox]{width:18px;min-height:18px;accent-color:var(--primary-color,#008577)}.check{flex-direction:row;align-items:center;gap:7px;color:var(--primary-text-color,#142b32)}.days{display:flex;gap:13px;flex-wrap:wrap;margin:15px 0}.settings-card{border:1px solid var(--divider-color,#dce4e5);padding:15px;border-radius:9px;margin:12px 0}.empty{text-align:center;padding:48px 12px;color:var(--secondary-text-color,#62767c)}.help{line-height:1.6;margin:8px 0 14px}.error{color:#c75d62}.subtle{font-size:12px}
+    .fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(225px,1fr));gap:15px}.fields label,label{display:flex;flex-direction:column;gap:7px;color:var(--secondary-text-color,#62767c);font-size:13px}input,select,textarea{width:100%;min-width:0;border:1px solid var(--divider-color,#ccdada);background:var(--secondary-background-color,#f6f8f8);color:var(--primary-text-color,#142b32);border-radius:7px;min-height:39px;padding:9px;font:inherit}select[multiple]{height:120px}input[type=checkbox]{width:18px;min-height:18px;accent-color:var(--primary-color,#008577)}.check{flex-direction:row;align-items:center;gap:7px;color:var(--primary-text-color,#142b32)}.days{display:flex;gap:13px;flex-wrap:wrap;margin:15px 0}.settings-card{border:1px solid var(--divider-color,#dce4e5);padding:15px;border-radius:9px;margin:12px 0}.empty{text-align:center;padding:48px 12px;color:var(--secondary-text-color,#62767c)}.help{line-height:1.6;margin:8px 0 14px}.error{color:#c75d62}.subtle{font-size:12px}
     .forecast-grid{display:grid;grid-template-columns:repeat(7,minmax(95px,1fr));gap:8px;overflow-x:auto;padding-bottom:6px}.forecast-day{border-radius:9px;padding:12px 6px;text-align:center;background:var(--secondary-background-color,#f2f6f7);display:flex;flex-direction:column;align-items:center;gap:7px;min-height:160px}.forecast-day .weather-icon{--mdc-icon-size:39px;margin:6px 0}.forecast-condition{min-height:31px;font-size:12px;line-height:1.25}.forecast-temp{font-size:18px;font-weight:600}.forecast-low{font-size:14px;font-weight:400;color:var(--secondary-text-color,#687a80)}.forecast-rain{font-size:12px;color:var(--secondary-text-color,#687a80)}.source-list{display:flex;gap:7px 16px;flex-wrap:wrap;margin-top:10px}.source-item{overflow-wrap:anywhere;font-size:12px}.weather-current{display:flex;align-items:center;gap:6px}.weather-current .weather-icon{--mdc-icon-size:26px;flex-shrink:0}.provider-row{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:end;gap:12px;margin:10px 0}.provider-row button{padding:9px}
+    #import-text{min-height:124px;resize:vertical;font-family:monospace;font-size:12px;line-height:1.4}input[type=file]{cursor:pointer}.import-source{margin:12px 0}.import-status{margin-top:10px;line-height:1.5}
     @media(max-width:720px){.container{padding:15px 10px 35px}.summary{grid-template-columns:1fr 1fr}.summary .stat{font-size:21px}.card,.section{padding:14px}h1{font-size:23px}.grid{grid-template-columns:1fr}.tabs{gap:20px}canvas{height:255px}.top{margin-bottom:12px}}
     </style><div class="container"><div class="top"><div><h1>Predictive Retic</h1><p class="subtitle">Irrigation planning &amp; soil moisture</p></div>${d?'<div class="toolbar"><span class="badge"><span class="dot" style="background:'+(d.config.enabled?"#e49c39":"#16a085")+'"></span>'+(d.config.enabled?"Automatic control":"Monitoring only")+'</span><button data-action="refresh">Refresh forecast</button>'+(d.active?'<button class="danger" data-action="stop">Stop watering</button>':'')+'</div>':""}</div>
     ${this.notice?'<div class="notice">'+esc(this.notice)+'</div>':""}
@@ -167,9 +199,20 @@ class PredictiveReticPanel extends HTMLElement {
     <section class="section"><div class="row"><h2>Valves in run order</h2><button data-action="add-zone">+ Add valve</button></div><p class="small help">Zones sharing sensors can use different calibrated gain and runtime limits. They are run one at a time. Suggested gain is provisional.</p>${c.zones.map((z,i)=>`<div class="settings-card"><div class="row"><h3>${i+1}. ${esc(z.name)}</h3><div class="toolbar"><button data-action="move-up" data-index="${i}" ${i===0?"disabled":""}>↑</button><button data-action="move-down" data-index="${i}" ${i===c.zones.length-1?"disabled":""}>↓</button><button class="danger" data-action="remove-zone" data-index="${i}">Remove</button></div></div><div class="fields">${this.field("Name","zones."+i+".name")}${this.select("Valve relay","zones."+i+".valve",["switch"],false)}<label>Moisture area<select data-path="zones.${i}.area"><option value="">Select area</option>${c.areas.map(a=>'<option value="'+esc(a.id)+'" '+(a.id===z.area?"selected":"")+'>'+esc(a.name)+'</option>').join("")}</select></label>${this.field("Minimum runtime (min)","zones."+i+".minimum_minutes","number",'min="1" max="30"')}${this.field("Maximum runtime (min)","zones."+i+".maximum_minutes","number",'min="1" max="30"')}${this.field("Effective watering gain (pp/min)","zones."+i+".gain","number",'min=".1" max="20" step=".1"')}</div></div>`).join("")}</section><button class="primary" data-action="save">Save settings</button>`;
   }
   learning() {
-    const d=this.data,c=d.config, opts=c.areas.map(a=>'<option value="'+esc(a.id)+'">'+esc(a.name)+'</option>').join("");
+    const d=this.data,c=d.config,areas=c.areas;
+    if(!areas.some(a=>a.id===this.importFront))this.importFront=areas.find(a=>a.id==="front")?.id||areas[0]?.id||"";
+    if(!areas.some(a=>a.id===this.importBack)||this.importFront===this.importBack)this.importBack=areas.find(a=>a.id==="backyard"&&a.id!==this.importFront)?.id||areas.find(a=>a.id!==this.importFront)?.id||"";
+    const areaOptions=selected=>areas.map(a=>'<option value="'+esc(a.id)+'" '+(a.id===selected?"selected":"")+'>'+esc(a.name)+'</option>').join("");
+    const result=this.importResult;
     return `<section class="section"><h2>Learning records</h2><div class="grid"><div><div class="big">${d.sample_count}</div><div class="muted">Hourly samples retained</div></div><div><div class="big">${d.imported}</div><div class="muted">Imported CSV records</div></div><div><div class="big">${Object.values(d.plan.areas).reduce((n,a)=>n+a.examples,0)}</div><div class="muted">Accepted area-day training examples</div></div></div><p class="help small">Learning uses stable 24-hour intervals outside watering and settling periods. Suspected rain, large probe changes, invalid readings and sensor replacements break training intervals. Similar weather, moisture and recency determine the predicted daily loss. Records are retained locally for up to 3 years by hourly capacity, independently of HA recorder.</p></section>
-    <section class="section"><h2>Import existing retic_learning.csv</h2><p class="help small">Uses the original hourly CSV format. Previously calculated drying rates are ignored; valid observations generate new training intervals. Select which configured area corresponds to each historical column.</p><div class="fields"><label>Front moisture column<select id="front">${opts}</select></label><label>Backyard moisture column<select id="back">${c.areas.slice().reverse().map(a=>'<option value="'+esc(a.id)+'">'+esc(a.name)+'</option>').join("")}</select></label><label>CSV file<input type="file" id="csv" accept=".csv,.txt,text/csv"></label></div><div class="toolbar spaced" style="margin-top:15px"><button class="primary" data-action="import" ${c.areas.length<2?"disabled":""}>Import and retrain</button></div></section>
+    <section class="section"><h2>Import existing retic history</h2><p class="help small">Choose the original CSV or paste its contents directly. Headerless ten-column logs are also supported. Old drying rates are ignored and recalculated from observations. Duplicate hours are skipped.</p><div class="fields"><label>Front moisture column<select id="front">${areaOptions(this.importFront)}</select></label><label>Backyard moisture column<select id="back">${areaOptions(this.importBack)}</select></label></div>
+    <label class="import-source">Choose CSV or text file<input type="file" id="csv" ${this.busy?"disabled":""} accept=".csv,.txt,.log,text/csv,text/plain"></label>
+    <label>Or paste CSV data<textarea id="import-text" rows="6" ${this.busy?"readonly":""} placeholder="timestamp,temperature,humidity,wind_speed,front_moisture,...">${esc(this.importText)}</textarea></label>
+    ${this.importFileName?'<div class="small import-status">File loaded: '+esc(this.importFileName)+'</div>':""}
+    ${areas.length<2?'<div class="notice import-status">Configure two separate moisture areas in Settings before importing front and backyard history.</div>':""}
+    <div class="toolbar spaced" style="margin-top:15px"><button class="primary" data-action="import" ${areas.length<2||this.busy?"disabled":""}>${this.busy?"Working…":"Import and retrain"}</button><button data-action="clear-import" ${this.busy?"disabled":""}>Clear input</button></div>
+    ${result?'<div class="notice"><strong>Import complete</strong><div class="import-status">'+result.added+' added · '+(result.duplicates||0)+' duplicate · '+result.rejected+' invalid · '+(result.outside||0)+' outside retention<br>Log range: '+esc(date(result.first))+' to '+esc(date(result.last))+'<br>'+Object.entries(d.plan.areas).map(([key,a])=>esc(areas.find(x=>x.id===key)?.name||key)+': '+a.examples+' accepted drying days').join(' · ')+'</div></div>':""}
+    </section>
     <section class="section"><h2>Export learning data</h2><p class="help small">JSON export includes raw sample values, per-probe data, weather, valve events and recorded runtimes for independent analysis or backup.</p><div class="toolbar"><select id="export-days" style="width:170px"><option value="30">Last 30 days</option><option value="90" selected>Last 90 days</option><option value="365">Last 12 months</option><option value="1098">All retained records</option></select><button data-action="export">Export JSON</button></div></section>
     <section class="section"><h2>Recent valve runs</h2><div class="tablewrap"><table><thead><tr><th>Time</th><th>Zone</th><th>Duration</th></tr></thead><tbody>${d.runs.map(r=>'<tr><td>'+esc(date(r.t))+'</td><td>'+esc(r.name)+'</td><td>'+num(r.minutes,2)+' min</td></tr>').join("")||'<tr><td colspan="3">No completed valve runs recorded yet.</td></tr>'}</tbody></table></div></section>`;
   }
