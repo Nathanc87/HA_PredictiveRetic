@@ -5,7 +5,7 @@ existing valves, moisture probes and weather sources, and monitor a dedicated
 sidebar dashboard. No templates, helpers, Lovelace YAML or external cloud
 service are needed.
 
-**Version 0.3.0 — native control switches and fixed/predictive scheduling.** The planning engine has
+**Version 0.4.0 — optional evening top-up watering.** The planning engine has
 unit tests, but the integration has not yet been tested against a running Home
 Assistant installation or real irrigation hardware.
 
@@ -195,3 +195,7 @@ node tests/test_panel_modes.mjs
 Open issues for installation errors, calibration feedback and requested
 improvements. The current release intentionally exposes a dashboard rather than
 creating dozens of additional Home Assistant entities.
+
+## Evening top-up
+
+Optional native switch `switch.predictive_retic_evening_topup` (off by default). At the configurable evening check time (default 19:00), on the existing allowed watering days, the controller considers only areas with fresh soil moisture below their configurable evening threshold. A completed morning watering cycle on the same day is required. Fixed mode uses the configured evening runtime; predictive mode uses moisture deficit divided by valve gain, capped by the evening maximum and zone maximum, with three accepted learning intervals required. Existing rain, interlock, valve feedback and 120-minute combined runtime safeguards remain active. The Overview previews per-zone evening runtime. Verify your local exemption and independent relay timeouts before enabling.

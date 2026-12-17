@@ -9,6 +9,7 @@ async def async_setup_entry(hass, entry, async_add_entities):
     async_add_entities([
         ReticModeSwitch(controller, "enabled", "Predictive Retic Control", "mdi:sprinkler-variant", "control"),
         ReticModeSwitch(controller, "predictive", "Predictive Retic Predictive Mode", "mdi:chart-line", "predictive_mode"),
+        ReticModeSwitch(controller, "evening_enabled", "Predictive Retic Evening Top-Up", "mdi:weather-night", "evening_topup"),
     ])
 
 

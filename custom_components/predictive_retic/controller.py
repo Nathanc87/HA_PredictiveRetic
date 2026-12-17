@@ -41,7 +41,7 @@ class ReticController:
     def __init__(self, hass, entry):
         self.hass, self.entry = hass, entry
         self.store = Store(hass, 1, f"{DOMAIN}.{entry.entry_id}")
-        self.data = {"config": {**defaults(), "name": entry.title}, "samples": [], "events": [], "runs": [], "active": [], "starts": {}, "last_slot": "", "legacy_imports": 0}
+        self.data = {"config": {**defaults(), "name": entry.title}, "samples": [], "events": [], "runs": [], "active": [], "starts": {}, "last_slot": "", "last_evening_slot": "", "morning_completed": "", "legacy_imports": 0}
         self.lock = asyncio.Lock()
         self.update_lock = asyncio.Lock()
         self.mode_lock = asyncio.Lock()
@@ -104,7 +104,7 @@ class ReticController:
         OFF takes precedence over edits and interrupts owned watering. Changing
         predictive mode during a run affects the next plan, not open valves.
         """
-        if key not in ("enabled", "predictive") or type(enabled) is not bool:
+        if key not in ("enabled", "predictive", "evening_enabled") or type(enabled) is not bool:
             raise ValueError("Invalid retic mode")
         async with self.mode_lock:
             if self.closed:
@@ -253,9 +253,11 @@ class ReticController:
         if self.closed or self.configuring:
             return
         now=dt_util.as_local(now)
-        if now.weekday() in self.config["days"] and now.strftime("%H:%M")==self.config["time"]:
-            if not self.task or self.task.done():
-                self.task=self.hass.async_create_task(self.run_scheduled(now),name="retic_schedule")
+        if now.weekday() in self.config["days"]:
+            evening = self.config["evening_enabled"] and now.strftime("%H:%M")==self.config["evening_time"]
+            morning = now.strftime("%H:%M")==self.config["time"]
+            if (morning or evening) and (not self.task or self.task.done()):
+                self.task=self.hass.async_create_task(self.run_scheduled(now, evening=evening),name="retic_evening" if evening else "retic_schedule")
         if now.minute==0 and (not self.refresh_task or self.refresh_task.done()):
             self.refresh_task=self.hass.async_create_task(self.refresh(sample=True),name="retic_hourly")
 
@@ -397,12 +399,13 @@ class ReticController:
         # Settings forms may be stale after an external HA automation toggles
         # a native mode switch. Never let a settings save override those modes.
         value=copy.deepcopy(value)
-        value.update(enabled=self.config["enabled"], predictive=self.config["predictive"])
+        value.update(enabled=self.config["enabled"], predictive=self.config["predictive"], evening_enabled=self.config["evening_enabled"])
         cfg=validate_config(value)
         self.validate_mappings(cfg)
         async with self.lock:
             cfg["enabled"]=self.config["enabled"]
             cfg["predictive"]=self.config["predictive"]
+            cfg["evening_enabled"]=self.config["evening_enabled"]
             cfg=validate_config(cfg)
             self.data["config"]=cfg
             await self.save()
@@ -463,7 +466,7 @@ class ReticController:
                            for s in live["weather"]["sources"]]
         weather_entities = [{"entity": state.entity_id, "name": state.attributes.get("friendly_name") or state.entity_id, "state": state.state}
                             for state in self.hass.states.async_all("weather")]
-        return {"mode_entities":dict(self.mode_entities),"weather_entities":weather_entities,"weather_days":daily_strip(providers,self.config["weather_mode"],now),"weather_sources":weather_sources,"config":self.config,"live":live,"plan":plan,"status":self.status,"error":self.error,"sample_count":len(self.data["samples"]),"imported":self.data["legacy_imports"],"history":history,"runs":self.data["runs"][-30:][::-1],"forecast_time":self.forecast_time,"active":bool(self.data["active"]),"last_slot":self.data["last_slot"]}
+        return {"mode_entities":dict(self.mode_entities),"weather_entities":weather_entities,"weather_days":daily_strip(providers,self.config["weather_mode"],now),"weather_sources":weather_sources,"config":self.config,"live":live,"plan":plan,"status":self.status,"error":self.error,"sample_count":len(self.data["samples"]),"imported":self.data["legacy_imports"],"history":history,"runs":self.data["runs"][-30:][::-1],"forecast_time":self.forecast_time,"active":bool(self.data["active"]),"last_slot":self.data["last_slot"],"morning_completed":self.data.get("morning_completed",""),"last_evening_slot":self.data.get("last_evening_slot","")}
 
     async def switch(self,entity,on):
         await asyncio.wait_for(self.hass.services.async_call("switch","turn_on" if on else "turn_off",{"entity_id":entity},blocking=True),timeout=15)
@@ -514,15 +517,19 @@ class ReticController:
     def interlock_ok(self):
         return not self.config["interlock"] or self.state(self.config["interlock"])=="on"
 
-    async def run_scheduled(self, now):
+    async def run_scheduled(self, now, evening=False):
         # No catch-up after restart. Never repeat the same scheduled slot.
         key=now.strftime("%Y-%m-%d %H:%M")
-        if not self.config["enabled"] or self.data["last_slot"]==key:
+        slot_key="last_evening_slot" if evening else "last_slot"
+        if not self.config["enabled"] or (evening and not self.config["evening_enabled"]) or self.data.get(slot_key)==key:
+            return
+        if evening and self.data.get("morning_completed") != now.strftime("%Y-%m-%d"):
+            self.status="Evening skipped: no completed morning cycle"
             return
         if self.data["active"]:
             self.status="Blocked: previous shutdown unconfirmed"
             return
-        self.data["last_slot"]=key
+        self.data[slot_key]=key
         async with self.lock:
             await self.save()
         self.error=""
@@ -541,7 +548,23 @@ class ReticController:
                 self.status="Skipped: valve/master not confirmed off";return
             if self.plan.get("runtime_limit_exceeded"):
                 self.status="Skipped: total runtime exceeds 120 minutes";return
-            plans=[{**z,"minutes":z["eligible_minutes"]} for z in self.plan.get("zones",[]) if z["eligible_minutes"]>0]
+            if evening:
+                live_areas=self.live()["areas"]
+                area_cfg={a["id"]:a for a in cfg["areas"]}
+                plans=[]
+                for z in cfg["zones"]:
+                    moisture=live_areas.get(z["area"],{}).get("moisture")
+                    threshold=area_cfg[z["area"]]["evening_threshold"]
+                    if moisture is None or moisture>=threshold:
+                        continue
+                    minutes=min(cfg["evening_minutes"],z["maximum_minutes"])
+                    if cfg["predictive"]:
+                        if len(self.examples.get(z["area"],[]))<3:
+                            continue
+                        minutes=min(minutes,max(1,round((threshold-moisture)/z["gain"])))
+                    plans.append({**z,"minutes":minutes})
+            else:
+                plans=[{**z,"minutes":z["eligible_minutes"]} for z in self.plan.get("zones",[]) if z["eligible_minutes"]>0]
             if not plans:
                 self.status=("Skipped: no watering required or fewer than 3 accepted learning days"
                              if cfg["predictive"] else "Skipped: no eligible fixed runtime");return
@@ -571,7 +594,11 @@ class ReticController:
                 if not await self.stop_owned():
                     raise RuntimeError("Could not verify valve shutdown")
                 await asyncio.sleep(2)
-            self.status="Watering complete"
+            self.status="Evening top-up complete" if evening else "Watering complete"
+            if not evening:
+                self.data["morning_completed"]=now.strftime("%Y-%m-%d")
+                async with self.lock:
+                    await self.save()
         except asyncio.CancelledError:
             self.status="Watering stopped"
             raise

@@ -43,7 +43,7 @@ def average(values):
 def defaults():
     return {
         "name": "Garden", "weather": "", "weather_sources": [], "weather_mode": "average", "rain_forecast": "", "rain_actual": "",
-        "interlock": "", "master": "", "enabled": False, "predictive": True, "default_minutes": 15,
+        "interlock": "", "master": "", "enabled": False, "predictive": True, "evening_enabled": False, "evening_time": "19:00", "evening_minutes": 10, "default_minutes": 15,
         "days": [2, 5], "time": "06:30", "rain_limit": 4.0,
         "stale_hours": 48, "settle_hours": 12, "areas": [], "zones": [],
     }
@@ -55,7 +55,7 @@ def validate_config(config):
     c.update(config)
     if not isinstance(c["name"], str) or not c["name"].strip():
         raise ValueError("Enter a controller name")
-    if not isinstance(c["enabled"], bool) or not isinstance(c["predictive"], bool):
+    if not isinstance(c["enabled"], bool) or not isinstance(c["predictive"], bool) or not isinstance(c["evening_enabled"], bool):
         raise ValueError("Invalid control or predictive mode")
     if not isinstance(c["days"], list) or not c["days"] or any(type(d) is not int or d not in range(7) for d in c["days"]):
         raise ValueError("Select at least one watering day")
@@ -65,7 +65,12 @@ def validate_config(config):
             raise ValueError
     except (ValueError, TypeError):
         raise ValueError("Watering time must be HH:MM") from None
-    for key, low, high in (("rain_limit", 0.1, 100), ("stale_hours", 1, 168), ("settle_hours", 0, 48), ("default_minutes", 1, MAX_ZONE_MINUTES)):
+    try:
+        if datetime.strptime(c["evening_time"], "%H:%M").strftime("%H:%M") != c["evening_time"] or c["evening_time"] <= c["time"]:
+            raise ValueError
+    except (TypeError, ValueError):
+        raise ValueError("Evening check must be HH:MM after morning time") from None
+    for key, low, high in (("evening_minutes", 1, MAX_ZONE_MINUTES), ("rain_limit", 0.1, 100), ("stale_hours", 1, 168), ("settle_hours", 0, 48), ("default_minutes", 1, MAX_ZONE_MINUTES)):
         value = number(c[key], low, high)
         if value is None:
             raise ValueError(f"Invalid {key}")
@@ -102,6 +107,9 @@ def validate_config(config):
         if not isinstance(sensors, list) or not sensors or len(sensors) > 8:
             raise ValueError("Assign 1–8 moisture sensors per area")
         a["sensors"] = list(dict.fromkeys(entity(s, ("sensor",)) for s in sensors))
+        a["evening_threshold"] = number(a.get("evening_threshold", a["minimum"]), 0, 100)
+        if a["evening_threshold"] is None:
+            raise ValueError("Invalid evening moisture threshold")
         for key, low, high in (("minimum", 0, 100), ("fallback_rate", 0, 50)):
             a[key] = number(a.get(key), low, high)
             if a[key] is None:

@@ -37,7 +37,7 @@ async def async_setup_entry(hass, entry):
         await panel_custom.async_register_panel(
             hass, webcomponent_name="predictive-retic-panel",
             frontend_url_path=DOMAIN, sidebar_title="Predictive Retic",
-            sidebar_icon="mdi:sprinkler-variant", module_url="/predictive_retic_assets/panel.js?v=0.3.0",
+            sidebar_icon="mdi:sprinkler-variant", module_url="/predictive_retic_assets/panel.js?v=0.4.0",
             require_admin=True, config={}
         )
         await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
@@ -103,7 +103,7 @@ async def ws_configure_weather(hass, connection, msg):
 
 @websocket_api.websocket_command({
     vol.Required("type"): "predictive_retic/mode",
-    vol.Required("key"): vol.In(("enabled", "predictive")),
+    vol.Required("key"): vol.In(("enabled", "predictive", "evening_enabled")),
     vol.Required("enabled"): bool,
 })
 @websocket_api.async_response
