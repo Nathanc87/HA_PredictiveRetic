@@ -616,8 +616,10 @@ class ReticController:
             self.plan=make_plan(cfg,now,self.live(),self.examples,self.active_forecast(now),self.forecast_rain(now, evening=evening),self.gains)
             if not self.config["enabled"] or not self.interlock_ok():
                 self.status="Skipped: disabled or interlock off";return
-            if self.plan.get("rain") is None or self.plan["rain"]>=cfg["rain_limit"]:
-                self.status="Skipped: rain limit or missing forecast";return
+            if self.plan.get("rain") is not None and self.plan["rain"] >= cfg["rain_limit"]:
+                self.status=f"Skipped: forecast rain {self.plan['rain']:.2f} mm >= limit {cfg['rain_limit']:.2f} mm";return
+            if self.plan.get("rain") is None:
+                _LOG.warning("Retic rainfall forecast unavailable; proceeding with watering because no rain limit can be evaluated")
             self.validate_mappings(cfg, include_probes=False, check_exists=False)
             all_switches=[z["valve"] for z in cfg["zones"]]+([cfg["master"]] if cfg["master"] else [])
             if any(self.state(s)!="off" for s in all_switches):
