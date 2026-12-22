@@ -236,7 +236,7 @@ class PredictiveReticPanel extends HTMLElement {
     ${this.eveningOverview()}
     ${this.forecastStrip()}
     <div class="grid spaced">${c.areas.map((a,i)=>{let v=p.areas[a.id]||{},live=d.live.areas[a.id]||{};return `<article class="card"><div class="row"><h3><span class="dot" style="background:${colors[i%colors.length]}"></span>${esc(a.name)}</h3><span class="badge">${esc(v.confidence)}</span></div><div class="big">${num(v.moisture)} <span class="muted" style="font-size:20px">%</span></div><div class="muted">${num(v.rate,2)} pp/day estimated drying</div><div class="pair"><div class="small">Next window<strong>${num(v.at_watering)}%</strong></div><div class="small">Following, no watering<strong>${num(v.predicted)}%</strong></div></div><p class="small">${v.examples||0} accepted drying days · ${v.matches||0} weather matches<br>${esc(v.method)} · minimum ${num(a.minimum)}%</p>${a.sensors.map(s=>'<div class="probe"><span class="muted">'+esc(this._hass?.states?.[s]?.attributes?.friendly_name||s)+'</span> · '+num(live.probes?.[s])+'%'+(live.probes?.[s]==null?' (unavailable/stale)':'')+'</div>').join("")}</article>`;}).join("")}</div>
-    <section class="section"><h2>Moisture history &amp; projection</h2><div class="legend">${c.areas.map((a,i)=>'<span><span class="dot" style="background:'+colors[i%colors.length]+'"></span>'+esc(a.name)+'</span>').join("")}<span><span class="line"></span>Predicted without watering</span></div><canvas id="graph" role="img" aria-label="Measured moisture over seven days and forecast to the following watering day"></canvas><p class="small">Dashed horizontal lines indicate area targets; vertical markers show watering windows. Rain is not credited as moisture. Forecast available through ${esc(date(p.forecast_until))}; missing weather uses current conditions or recent drying.</p></section>
+    <section class="section"><h2>Moisture history &amp; projection</h2><div class="legend">${c.areas.map((a,i)=>'<span><span class="dot" style="background:'+colors[i%colors.length]+'"></span>'+esc(a.name)+'</span>').join("")}<span><span class="line"></span>Predicted without watering</span><span><span class="line"></span>Previous 24h predictions (dotted)</span></div><canvas id="graph" role="img" aria-label="Measured moisture over seven days and forecast to the following watering day"></canvas><p class="small">Dashed horizontal lines indicate area targets; vertical markers show watering windows. Rain is not credited as moisture. Forecast available through ${esc(date(p.forecast_until))}; missing weather uses current conditions or recent drying.</p></section>
 `;
   }
   modeControls() {
@@ -344,6 +344,13 @@ class PredictiveReticPanel extends HTMLElement {
       const color=colors[i%colors.length];ctx.strokeStyle=color;ctx.globalAlpha=.4;ctx.setLineDash([3,5]);ctx.beginPath();ctx.moveTo(l,y(a.minimum));ctx.lineTo(r,y(a.minimum));ctx.stroke();ctx.globalAlpha=1;ctx.setLineDash([]);
       const draw=(rows,dashed)=>{ctx.strokeStyle=color;ctx.lineWidth=2;ctx.setLineDash(dashed?[6,5]:[]);ctx.beginPath();let last=null;for(let p of rows){if(p.moisture==null){last=null;continue;}if(last==null||(!dashed&&p.t-last>2.5*3600))ctx.moveTo(x(p.t),y(p.moisture));else ctx.lineTo(x(p.t),y(p.moisture));last=p.t;}ctx.stroke();ctx.setLineDash([]);};
       draw(d.history.map(p=>({t:p.t,moisture:p.areas[a.id]})).concat([{t:now,moisture:d.live.areas[a.id]?.moisture}]),false);draw(d.plan.areas[a.id]?.curve||[],true);
+      // Predictions were recorded when issued, not fitted retrospectively.
+      const past=(d.prediction_history||[]).filter(p=>p.area===a.id&&p.target<=now)
+        .sort((p,q)=>p.target-q.target);
+      ctx.strokeStyle=color;ctx.lineWidth=1.7;ctx.globalAlpha=.75;ctx.setLineDash([2,4]);
+      ctx.beginPath();let previous=null;
+      for(const p of past){if(previous===null||p.target-previous>3*3600)ctx.moveTo(x(p.target),y(p.moisture));else ctx.lineTo(x(p.target),y(p.moisture));previous=p.target;}
+      ctx.stroke();ctx.setLineDash([]);ctx.globalAlpha=1;
     });ctx.restore();
   }
 }
