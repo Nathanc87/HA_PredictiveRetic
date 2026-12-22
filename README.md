@@ -207,3 +207,7 @@ Completed valve runtimes and hourly moisture observations now calibrate moisture
 ## CSV backup (v0.5.1)
 
 The integration automatically exports retained hourly moisture/weather training samples, valve state events, and completed watering runtimes to `/config/predictive_retic_integration.csv` at startup and whenever persistent data is saved. The CSV includes a header row and a `record_type` column (`moisture_weather_sample`, `valve_event`, or `completed_run`), ISO-8601 UTC timestamps, area and zone identifiers, moisture values, per-probe readings in JSON, weather measurements, valve states, and runtimes. It is atomically replaced so interrupted writes do not leave a partially written backup. Home Assistant `.storage` remains the authoritative database; the CSV is a human-readable backup/export, not an automatic restore input. Keep your normal Home Assistant backups as well.
+
+## Historical forecast accuracy graph (v0.5.3)
+
+The Moisture history & projection graph now overlays dotted 24-hour-ahead predictions issued during hourly sampling. Each prediction is persisted in Home Assistant storage when issued and displayed against actual measured moisture at its target timestamp; no historical forecasts are reconstructed using future readings. Forecast history accumulates only after upgrading and retains up to 30 days (the graph shows seven). The forecasts assume no irrigation or rain; comparison across wetting events is not a pure measure of drying prediction accuracy.
