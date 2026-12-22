@@ -428,15 +428,16 @@ class ReticController:
                 return
             live=self.live()
             if sample:
-                # Save a forward-only forecast before incorporating the new hourly
-                # sample. Never reconstruct historical predictions from future data.
+                # Forecast the next hourly reading using the model available NOW.
+                # Predictions are immutable and are compared only after their target.
                 predicted = []
                 for aid, area in self.plan.get("areas", {}).items():
-                    current = self.live()["areas"].get(aid, {}).get("moisture")
+                    current = live["areas"].get(aid, {}).get("moisture")
                     rate = number(area.get("rate"), 0, 35)
                     if current is not None and rate is not None:
-                        predicted.append({"issued": live["t"], "target": live["t"] + DAY,
-                                          "area": aid, "moisture": round(max(0, current-rate), 2)})
+                        predicted.append({"issued": live["t"], "target": live["t"] + HOUR,
+                                          "area": aid, "moisture": round(max(0, current-rate/24), 2),
+                                          "baseline": current})
                 async with self.lock:
                     self.data.setdefault("prediction_history", []).extend(predicted)
                     self.data["prediction_history"] = [p for p in self.data["prediction_history"]
@@ -549,6 +550,33 @@ class ReticController:
         history=[{"t":r["t"],"areas":{aid:a.get("moisture") for aid,a in r["areas"].items()},"weather":r.get("weather",{})} for r in self.data["samples"] if r["t"]>=cutoff]
         prediction_history = [p for p in self.data.get("prediction_history", [])
                               if p.get("target", 0) >= cutoff and p.get("issued", 0) <= now.timestamp()]
+        # Compare predictions to the nearest actual hourly reading. Wetting events
+        # and unexplained moisture jumps break the dry-down comparison.
+        comparison = {}
+        for area in self.config["areas"]:
+            aid = area["id"]
+            actual = sorted((h for h in history if h["areas"].get(aid) is not None), key=lambda h: h["t"])
+            events = [e["t"] for e in self.data["events"] if e.get("area") == aid]
+            accepted, errors = [], []
+            for pred in prediction_history:
+                if pred.get("area") != aid or pred.get("baseline") is None or pred["target"] > now.timestamp():
+                    continue
+                matched = min(actual, key=lambda h: abs(h["t"]-pred["target"])) if actual else None
+                if not matched or abs(matched["t"]-pred["target"]) > 35*60:
+                    continue
+                if any(pred["issued"] <= t <= matched["t"] for t in events):
+                    continue
+                observed = matched["areas"][aid]
+                if observed - pred["baseline"] > 2.5:
+                    continue
+                if any(h.get("weather", {}).get("rain", 0) is not None and
+                       (h.get("weather", {}).get("rain") or 0) > 0.2
+                       for h in history if pred["issued"] <= h["t"] <= matched["t"]):
+                    continue
+                accepted.append({"t": matched["t"], "moisture": pred["moisture"]})
+                errors.append(abs(pred["moisture"]-observed))
+            comparison[aid] = {"points": accepted, "mae": round(sum(errors)/len(errors), 2) if errors else None,
+                               "count": len(errors)}
         providers = self.valid_providers(now)
         provider_index = {p["entity"]: p for p in providers}
         weather_sources = [{**s, "hourly": len(provider_index.get(s["entity"], {}).get("hourly", [])),
@@ -556,7 +584,7 @@ class ReticController:
                            for s in live["weather"]["sources"]]
         weather_entities = [{"entity": state.entity_id, "name": state.attributes.get("friendly_name") or state.entity_id, "state": state.state}
                             for state in self.hass.states.async_all("weather")]
-        return {"mode_entities":dict(self.mode_entities),"weather_entities":weather_entities,"weather_days":daily_strip(providers,self.config["weather_mode"],now),"weather_sources":weather_sources,"config":self.config,"live":live,"plan":plan,"status":self.status,"error":self.error,"sample_count":len(self.data["samples"]),"imported":self.data["legacy_imports"],"history":history,"prediction_history":prediction_history,"runs":self.data["runs"][-30:][::-1],"forecast_time":self.forecast_time,"active":bool(self.data["active"]),"last_slot":self.data["last_slot"],"morning_completed":self.data.get("morning_completed",""),"last_evening_slot":self.data.get("last_evening_slot","")}
+        return {"mode_entities":dict(self.mode_entities),"weather_entities":weather_entities,"weather_days":daily_strip(providers,self.config["weather_mode"],now),"weather_sources":weather_sources,"config":self.config,"live":live,"plan":plan,"status":self.status,"error":self.error,"sample_count":len(self.data["samples"]),"imported":self.data["legacy_imports"],"history":history,"prediction_history":prediction_history,"comparison":comparison,"runs":self.data["runs"][-30:][::-1],"forecast_time":self.forecast_time,"active":bool(self.data["active"]),"last_slot":self.data["last_slot"],"morning_completed":self.data.get("morning_completed",""),"last_evening_slot":self.data.get("last_evening_slot","")}
 
     async def switch(self,entity,on):
         await asyncio.wait_for(self.hass.services.async_call("switch","turn_on" if on else "turn_off",{"entity_id":entity},blocking=True),timeout=15)
