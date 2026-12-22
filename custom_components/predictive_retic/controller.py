@@ -98,7 +98,7 @@ class ReticController:
     def __init__(self, hass, entry):
         self.hass, self.entry = hass, entry
         self.store = Store(hass, 1, f"{DOMAIN}.{entry.entry_id}")
-        self.data = {"config": {**defaults(), "name": entry.title}, "samples": [], "events": [], "runs": [], "active": [], "starts": {}, "last_slot": "", "last_evening_slot": "", "morning_completed": "", "legacy_imports": 0}
+        self.data = {"config": {**defaults(), "name": entry.title}, "samples": [], "events": [], "runs": [], "active": [], "starts": {}, "last_slot": "", "last_evening_slot": "", "morning_completed": "", "legacy_imports": 0, "prediction_history": []}
         self.lock = asyncio.Lock()
         self.update_lock = asyncio.Lock()
         self.mode_lock = asyncio.Lock()
@@ -428,7 +428,19 @@ class ReticController:
                 return
             live=self.live()
             if sample:
+                # Save a forward-only forecast before incorporating the new hourly
+                # sample. Never reconstruct historical predictions from future data.
+                predicted = []
+                for aid, area in self.plan.get("areas", {}).items():
+                    current = self.live()["areas"].get(aid, {}).get("moisture")
+                    rate = number(area.get("rate"), 0, 35)
+                    if current is not None and rate is not None:
+                        predicted.append({"issued": live["t"], "target": live["t"] + DAY,
+                                          "area": aid, "moisture": round(max(0, current-rate), 2)})
                 async with self.lock:
+                    self.data.setdefault("prediction_history", []).extend(predicted)
+                    self.data["prediction_history"] = [p for p in self.data["prediction_history"]
+                        if p["issued"] >= live["t"] - 30*DAY][-3000:]
                     # One row per UTC hour, not per template evaluation.
                     bucket=int(live["t"]//HOUR)
                     self.data["samples"]=[r for r in self.data["samples"] if int(r["t"]//HOUR)!=bucket]+[live]
@@ -535,6 +547,8 @@ class ReticController:
         plan=make_plan(self.config,now,live,self.examples,self.active_forecast(now),self.forecast_rain(now),self.gains)
         cutoff=now.timestamp()-7*DAY
         history=[{"t":r["t"],"areas":{aid:a.get("moisture") for aid,a in r["areas"].items()},"weather":r.get("weather",{})} for r in self.data["samples"] if r["t"]>=cutoff]
+        prediction_history = [p for p in self.data.get("prediction_history", [])
+                              if p.get("target", 0) >= cutoff and p.get("issued", 0) <= now.timestamp()]
         providers = self.valid_providers(now)
         provider_index = {p["entity"]: p for p in providers}
         weather_sources = [{**s, "hourly": len(provider_index.get(s["entity"], {}).get("hourly", [])),
@@ -542,7 +556,7 @@ class ReticController:
                            for s in live["weather"]["sources"]]
         weather_entities = [{"entity": state.entity_id, "name": state.attributes.get("friendly_name") or state.entity_id, "state": state.state}
                             for state in self.hass.states.async_all("weather")]
-        return {"mode_entities":dict(self.mode_entities),"weather_entities":weather_entities,"weather_days":daily_strip(providers,self.config["weather_mode"],now),"weather_sources":weather_sources,"config":self.config,"live":live,"plan":plan,"status":self.status,"error":self.error,"sample_count":len(self.data["samples"]),"imported":self.data["legacy_imports"],"history":history,"runs":self.data["runs"][-30:][::-1],"forecast_time":self.forecast_time,"active":bool(self.data["active"]),"last_slot":self.data["last_slot"],"morning_completed":self.data.get("morning_completed",""),"last_evening_slot":self.data.get("last_evening_slot","")}
+        return {"mode_entities":dict(self.mode_entities),"weather_entities":weather_entities,"weather_days":daily_strip(providers,self.config["weather_mode"],now),"weather_sources":weather_sources,"config":self.config,"live":live,"plan":plan,"status":self.status,"error":self.error,"sample_count":len(self.data["samples"]),"imported":self.data["legacy_imports"],"history":history,"prediction_history":prediction_history,"runs":self.data["runs"][-30:][::-1],"forecast_time":self.forecast_time,"active":bool(self.data["active"]),"last_slot":self.data["last_slot"],"morning_completed":self.data.get("morning_completed",""),"last_evening_slot":self.data.get("last_evening_slot","")}
 
     async def switch(self,entity,on):
         await asyncio.wait_for(self.hass.services.async_call("switch","turn_on" if on else "turn_off",{"entity_id":entity},blocking=True),timeout=15)
