@@ -211,3 +211,7 @@ The integration automatically exports retained hourly moisture/weather training 
 ## Historical forecast accuracy graph (v0.5.3)
 
 The Moisture history & projection graph now overlays dotted 24-hour-ahead predictions issued during hourly sampling. Each prediction is persisted in Home Assistant storage when issued and displayed against actual measured moisture at its target timestamp; no historical forecasts are reconstructed using future readings. Forecast history accumulates only after upgrading and retains up to 30 days (the graph shows seven). The forecasts assume no irrigation or rain; comparison across wetting events is not a pure measure of drying prediction accuracy.
+
+## Prediction versus actual (v0.5.4)
+
+The moisture chart distinguishes solid measured readings, dashed future projections and thick dotted historical one-hour-ahead forecasts. Historical predictions are saved at issuance, then compared with the nearest measured sample (within 35 minutes) only after the target time. Comparisons across recorded valve events, detected moisture increases and recorded rainfall are excluded. The per-area card displays mean absolute prediction error (percentage points) and accepted comparison count. Forecast segments break at gaps/wetting, rather than treating irrigation-driven increases as a drying prediction error. Old 24-hour predictions from v0.5.3 remain stored but are excluded from the new one-hour accuracy comparison.
