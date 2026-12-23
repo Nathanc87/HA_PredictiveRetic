@@ -11,7 +11,7 @@ from homeassistant.core import HomeAssistant
 from .controller import ReticController
 
 DOMAIN = "predictive_retic"
-PLATFORMS = [Platform.SWITCH]
+PLATFORMS = [Platform.SWITCH, Platform.SENSOR]
 _LOG = logging.getLogger(__name__)
 
 async def async_setup(hass: HomeAssistant, config):
@@ -37,7 +37,7 @@ async def async_setup_entry(hass, entry):
         await panel_custom.async_register_panel(
             hass, webcomponent_name="predictive-retic-panel",
             frontend_url_path=DOMAIN, sidebar_title="Predictive Retic",
-            sidebar_icon="mdi:sprinkler-variant", module_url="/predictive_retic_assets/panel.js?v=0.4.0",
+            sidebar_icon="mdi:sprinkler-variant", module_url="/predictive_retic_assets/panel.js?v=0.5.5",
             require_admin=True, config={}
         )
         await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
