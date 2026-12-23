@@ -454,9 +454,7 @@ def make_plan(config, now, live, examples, forecast, rain, gains=None):
         if not predictive:
             runtime = fixed_runtime
             reason = "Fixed runtime (maximum capped)" if fixed_runtime < fixed_setting else "Fixed schedule runtime"
-        if rain is None:
-            runtime, reason = 0, "Rain forecast unavailable"
-        elif rain >= config["rain_limit"]:
+        if rain is not None and rain >= config["rain_limit"]:
             runtime, reason = 0, "Rain forecast above limit"
         eligible = runtime if not predictive or a["examples"] >= 3 else 0
         if selected_runtime is None:
