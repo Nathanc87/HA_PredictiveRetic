@@ -61,9 +61,26 @@ class PredictiveReticPanel extends HTMLElement {
     return '<label>'+esc(label)+'<input data-path="'+esc(path)+'" type="'+type+'" value="'+esc(v)+'" '+extra+'></label>';
   }
   select(label,path,domains,optional=true,multi=false) {
+    const rainfall=path==="rain_forecast"||path==="rain_actual";
+    if(rainfall){
+      const current=this.value(path)||"";
+      const entries=Object.entries(this._hass?.states||{}).filter(([id,state])=>
+        id.startsWith("sensor.") && (state.attributes?.unit_of_measurement||"").toLowerCase()==="mm");
+      entries.sort((a,b)=>(a[1].attributes?.friendly_name||a[0]).localeCompare(b[1].attributes?.friendly_name||b[0]));
+      if(current&&!entries.some(([id])=>id===current))entries.unshift([current,{attributes:{friendly_name:"Invalid selection (not a rainfall sensor)"}}]);
+      return '<label>'+esc(label)+'<select data-path="'+esc(path)+'"><option value="" '+(!current?'selected':'')+'>Not assigned — use weather forecasts</option>'+
+        entries.map(([id,state])=>'<option value="'+esc(id)+'" '+(id===current?'selected':'')+'>'+esc((state.attributes?.friendly_name||id)+' · '+id)+'</option>').join('')+
+        '</select><button type="button" data-action="clear-optional" data-field="'+esc(path)+'" style="margin-top:6px">Clear selection</button></label>';
+    }
     return '<label>'+esc(label)+'<select data-path="'+esc(path)+'" '+(multi?'multiple size="5"':'')+'>'+this.options(domains,this.value(path),optional,multi)+'</select></label>';
   }
   value(path) { return path.split(".").reduce((o,k)=>o?.[k],this.draft); }
+  clearOptional(path) {
+    if(!this.draft||!["rain_forecast","rain_actual","interlock","master"].includes(path))return;
+    this.collectSettings();
+    this.draft[path]="";
+    this.render();
+  }
   change(e) {
     const el=e.target,p=el.dataset?.path;
     if(el.id==="import-text"){this.importText=el.value;this.importFileName="";return;}
@@ -110,6 +127,8 @@ class PredictiveReticPanel extends HTMLElement {
     finally{this.busy=false;this.render();}
   }
   async click(e) {
+    const clear=e.target.closest('[data-action="clear-optional"]');
+    if(clear){this.clearOptional(clear.dataset.field);return;}
     const b=e.target.closest("button");if(!b||this.busy)return;
     const action=b.dataset.action, i=Number(b.dataset.index);
     if(!action)return;
