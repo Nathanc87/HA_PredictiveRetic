@@ -216,6 +216,10 @@ class ReticController:
         if not obj:
             return None
         if kind:
+            unit = str(obj.attributes.get("unit_of_measurement") or "").strip().lower()
+            if kind == "rain" and unit not in ("mm", "cm", "in"):
+                _LOG.warning("Ignoring non-rainfall sensor %s with unit %r", entity, unit)
+                return None
             return convert(obj.state, obj.attributes.get("unit_of_measurement"), kind)
         return number(obj.state)
 
